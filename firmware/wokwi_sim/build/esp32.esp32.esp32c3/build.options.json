@@ -1,0 +1,9 @@
+{
+  "additionalFiles": "",
+  "compiler.optimization_flags": "-Os",
+  "customBuildProperties": "",
+  "fqbn": "esp32:esp32:esp32c3",
+  "hardwareFolders": "/home/tept/.arduino15/packages/esp32/hardware/esp32/3.3.12,/home/tept/.arduino15/packages/esp32/hardware/esp32/3.3.12",
+  "otherLibrariesFolders": "/home/tept/Arduino/libraries",
+  "sketchLocation": "/home/tept/.t3/projects/ghost-map/firmware/wokwi_sim"
+}

@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ghost Map — Live Cycling Navigation &amp; E-Ink Companion</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <style>
+    :root {
+      --bg: #0b0c0f;
+      --panel: #14161b;
+      --border: #252832;
+      --text: #f3f4f6;
+      --muted: #8b91a0;
+      --accent: #e62e2d;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      flex-wrap: wrap;
+    }
+    header h1 { font-size: 14px; letter-spacing: 0.14em; text-transform: uppercase; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+    .search-bar {
+      display: flex;
+      gap: 8px;
+      flex: 1;
+      min-width: 240px;
+      max-width: 480px;
+      margin-left: auto;
+    }
+    input[type="text"] {
+      flex: 1;
+      font-family: inherit;
+      font-size: 12px;
+      padding: 8px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #0d0f13;
+      color: var(--text);
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: #555c6e; }
+    button {
+      font-family: inherit;
+      font-size: 12px;
+      padding: 8px 13px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #1d2028;
+      color: var(--text);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover { background: #272b36; border-color: #454b5c; }
+    button.primary { background: #f3f4f6; color: #0b0c0f; border-color: #f3f4f6; font-weight: 700; }
+    button.primary:hover { background: #ffffff; }
+
+    .layout {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 310px;
+      min-height: 0;
+    }
+    @media (max-width: 820px) {
+      .layout { grid-template-columns: 1fr; }
+      #map { min-height: 50vh; }
+    }
+
+    #map {
+      width: 100%;
+      height: calc(100vh - 58px);
+      background: #0f1115;
+    }
+    .leaflet-tile-pane {
+      filter: grayscale(100%) invert(92%) contrast(115%) brightness(88%);
+    }
+
+    .sidebar {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+    }
+    .section-title {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.14em;
+      color: var(--muted);
+    }
+    .device-shell {
+      background: #1a1d24;
+      border: 2px solid #2e3340;
+      border-radius: 22px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      transition: box-shadow 0.2s ease;
+    }
+    .device-shell.glyph-active {
+      box-shadow: 0 0 0 2px rgba(255,255,255,0.85), 0 0 24px rgba(255,255,255,0.3);
+    }
+    .epd-bezel {
+      background: #090a0c;
+      padding: 8px;
+      border-radius: 12px;
+      border: 1px solid #2a2e38;
+    }
+    .epd-screen {
+      position: relative;
+      width: 220px;
+      height: 220px;
+      border-radius: 6px;
+      overflow: hidden;
+      background: #f5f5f2;
+      color: #111214;
+    }
+    .epd-screen.dark {
+      background: #0f1013;
+      color: #f5f5f2;
+    }
+    .radar-mask {
+      position: absolute;
+      left: 30px;
+      top: 40px;
+      width: 160px;
+      height: 160px;
+      border-radius: 50%;
+      overflow: hidden;
+      border: 1.5px solid currentColor;
+      background: #e9e9e4;
+      perspective: 220px;
+    }
+    .epd-screen.dark .radar-mask {
+      background: #14161a;
+    }
+    #minimap-tilt {
+      position: absolute;
+      left: -80px;
+      top: -80px;
+      width: 320px;
+      height: 320px;
+      transform-origin: center center;
+      transform: rotateX(48deg) rotateZ(0deg);
+      transition: transform 0.4s linear;
+    }
+    #minimap {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+    }
+    #minimap .leaflet-tile-pane {
+      filter: grayscale(100%) invert(100%) contrast(240%) brightness(115%);
+    }
+    .epd-screen.dark #minimap .leaflet-tile-pane {
+      filter: grayscale(100%) contrast(250%) brightness(145%);
+    }
+    .epd-screen.dark::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        0deg,
+        rgba(255, 255, 255, 0.025) 0px,
+        rgba(255, 255, 255, 0.025) 1px,
+        transparent 1px,
+        transparent 2px
+      );
+    }
+    #minimap .leaflet-control-container { display: none !important; }
+    canvas#hud {
+      position: absolute;
+      inset: 0;
+      width: 220px;
+      height: 220px;
+      pointer-events: none;
+    }
+    .hw-meta {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+    .status {
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--muted);
+      padding: 10px;
+      background: #0d0f13;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .turn-box {
+      padding: 10px;
+      background: #0d0f13;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 12px;
+    }
+    .turn-box strong { display: block; font-size: 14px; margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <header>
+    <svg width="20" height="30" viewBox="0 0 108 163" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Ghost Map">
+      <path d="M53.5 2C4 2 4 70.5 4 70.5V142.5C4 142.5 5 158 12 160C20 162 20 143 30 142.5C41 142 42 162 53.5 160C64 158.5 62 142.5 72 142.5C82 142.5 80 160 89.5 160C99 160 106 162 104 142.5C101 118 104 70.5 104 70.5C104 41 104 2 53.5 2Z" fill="#f3f4f6" stroke="#111" stroke-width="4" stroke-dasharray="4 4"/>
+      <circle cx="32" cy="38" r="7" fill="#111"/>
+      <circle cx="62" cy="38" r="7" fill="#111"/>
+    </svg>
+    <h1>Ghost Map</h1>
+    <span class="dot"></span>
+    <form id="searchForm" class="search-bar">
+      <input id="destInput" type="text" placeholder="Search destination (e.g. Parque Ibirapuera, SP)..." />
+      <button type="submit" class="primary">Route</button>
+    </form>
+    <button id="btnConnect">Connect ESP32</button>
+  </header>
+
+  <div class="layout">
+    <div id="map"></div>
+
+    <aside class="sidebar">
+      <div class="section-title">Live ESP32 3D Radar (Heading-Up)</div>
+      <div id="shell" class="device-shell">
+        <div class="epd-bezel">
+          <div id="epdScreen" class="epd-screen dark">
+            <div class="radar-mask">
+              <div id="minimap-tilt">
+                <div id="minimap"></div>
+              </div>
+            </div>
+            <canvas id="hud" width="220" height="220"></canvas>
+          </div>
+        </div>
+        <div class="hw-meta">
+          <span id="displayModeLabel">2.0" IPS LCD (DARK)</span>
+          <span id="bleBadge">BLE: OFFLINE</span>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button id="btnRide" class="primary">Start Ride</button>
+        <button id="btnGps">My GPS</button>
+        <button id="btnInvert">Invert B&amp;W</button>
+      </div>
+
+      <div id="turnBox" class="turn-box">
+        <strong>No active route</strong>
+        Click anywhere on the map or search a destination to route.
+      </div>
+
+      <div id="status" class="status">
+        Click anywhere on the map to route. Powered by OpenFreeMap 3D vector tiles + OSRM (100% free, no API key).
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    const SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+    const NAV_CHAR_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+    const FRAME_CHAR_UUID = "6e400004-b5a3-f393-e0a9-e50e24dcca9e";
+
+    let origin = [-23.5614, -46.6559]; // Av. Paulista, SP
+    let destination = null;
+    let routeCoords = []; // [[lat, lon], ...]
+    let routeSteps = [];
+    let riderIdx = 0;
+    let rideTimer = null;
+    let invert = true; // true = LCD Dark mode, false = E-Ink Light mode
+    let navChar = null;
+    let frameChar = null;
+    let streamingFrame = false;
+    let smoothHeading = 0;
+    let lastFrameHash = 0;
+
+    function unwrapAngle(prev, target) {
+      let delta = ((target - prev + 540) % 360) - 180;
+      return prev + delta;
+    }
+
+    function fnv1aHash(bytes) {
+      let h = 2166136261;
+      for (let i = 0; i < bytes.length; i++) {
+        h ^= bytes[i];
+        h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    }
+
+    // Pack 200x200 canvas into 5,000-byte 1-bit bitmap (MSB first) + RLE compress
+    function encode1BitRle(sourceCanvas) {
+      const tmp = document.createElement("canvas");
+      tmp.width = 200;
+      tmp.height = 200;
+      const tctx = tmp.getContext("2d");
+      tctx.drawImage(sourceCanvas, 0, 0, 200, 200);
+      const pixels = tctx.getImageData(0, 0, 200, 200).data;
+
+      const packed = new Uint8Array(5000);
+      for (let i = 0; i < 40000; i++) {
+        const idx = i * 4;
+        const lum = 0.299 * pixels[idx] + 0.587 * pixels[idx + 1] + 0.114 * pixels[idx + 2];
+        const bit = invert ? (lum > 110 ? 1 : 0) : (lum < 140 ? 1 : 0);
+        if (bit) packed[i >> 3] |= (0x80 >> (i & 7));
+      }
+
+      const rle = [];
+      let i = 0;
+      while (i < packed.length) {
+        const val = packed[i];
+        let run = 1;
+        while (i + run < packed.length && packed[i + run] === val && run < 255) run++;
+        rle.push(run, val);
+        i += run;
+      }
+      return new Uint8Array(rle);
+    }
+
+    async function streamFrameToEsp32() {
+      if (!frameChar || streamingFrame) return;
+      streamingFrame = true;
+      try {
+        const rle = encode1BitRle(hudCanvas);
+        const h = fnv1aHash(rle);
+        if (h === lastFrameHash) return; // Skip identical frames to save ESP32 battery
+        lastFrameHash = h;
+        // 0x01 START: [cmd, w_lo, w_hi, h_lo, h_hi, invert]
+        await frameChar.writeValueWithoutResponse(new Uint8Array([0x01, 200, 0, 200, 0, invert ? 1 : 0]));
+        // 0x02 DATA chunks (480 bytes max per BLE packet)
+        const CHUNK = 478;
+        for (let off = 0; off < rle.length; off += CHUNK) {
+          const slice = rle.subarray(off, off + CHUNK);
+          const pkt = new Uint8Array(1 + slice.length);
+          pkt[0] = 0x02;
+          pkt.set(slice, 1);
+          await frameChar.writeValueWithoutResponse(pkt);
+        }
+        // 0x03 END
+        await frameChar.writeValueWithoutResponse(new Uint8Array([0x03]));
+        bleBadgeEl.textContent = `BLE: ${(rle.length / 1024).toFixed(1)}KB`;
+      } catch (err) {
+        statusEl.textContent = `BLE frame error: ${err.message}`;
+      } finally {
+        streamingFrame = false;
+      }
+    }
+
+    const epdScreenEl = document.getElementById("epdScreen");
+    const hudCanvas = document.getElementById("hud");
+    const hudCtx = hudCanvas.getContext("2d");
+    const shellEl = document.getElementById("shell");
+    const statusEl = document.getElementById("status");
+    const bleBadgeEl = document.getElementById("bleBadge");
+    const turnBoxEl = document.getElementById("turnBox");
+    const btnRide = document.getElementById("btnRide");
+
+    // 1. Main interactive Leaflet map
+    const map = L.map("map", { zoomControl: true }).setView(origin, 15);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap"
+    }).addTo(map);
+
+    const riderIcon = L.divIcon({
+      className: "",
+      html: `<div style="width:16px;height:16px;border-radius:50%;background:#fff;border:3px solid #e62e2d;box-shadow:0 0 12px rgba(230,46,45,0.8);"></div>`,
+      iconSize: [16, 16],
+      iconAnchor: [8, 8]
+    });
+    const riderMarker = L.marker(origin, { icon: riderIcon }).addTo(map);
+    let destMarker = null;
+    let routeLine = null;
+
+    // 2. Real 3D-tilted Forza/GTA Radar using Leaflet + CSS 3D perspective (shares OSM tile cache = instant!)
+    const miniMapTiltEl = document.getElementById("minimap-tilt");
+    const miniMap = L.map("minimap", {
+      zoomControl: false,
+      attributionControl: false,
+      dragging: false,
+      scrollWheelZoom: false,
+      doubleClickZoom: false,
+      boxZoom: false,
+      keyboard: false,
+      tap: false
+    }).setView(origin, 16);
+
+    // Ultra-minimalist no-label streets-only dark basemap (free, no API key)
+    L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
+      maxZoom: 16
+    }).addTo(miniMap);
+
+    let miniRouteHalo = null;
+    let miniRouteLine = null;
+
+    function syncMiniMapRoute() {
+      if (miniRouteHalo) miniMap.removeLayer(miniRouteHalo);
+      if (miniRouteLine) miniMap.removeLayer(miniRouteLine);
+      if (routeCoords.length < 2) return;
+
+      const haloColor = invert ? "#0f1013" : "#f5f5f2";
+      const lineColor = invert ? "#ffffff" : "#111214";
+
+      miniRouteHalo = L.polyline(routeCoords, {
+        color: haloColor,
+        weight: 9,
+        opacity: 0.95
+      }).addTo(miniMap);
+
+      miniRouteLine = L.polyline(routeCoords, {
+        color: lineColor,
+        weight: 5,
+        dashArray: "2 9",
+        lineCap: "round",
+        opacity: 1
+      }).addTo(miniMap);
+    }
+
+    map.on("click", (e) => {
+      setDestination([e.latlng.lat, e.latlng.lng], `${e.latlng.lat.toFixed(4)}, ${e.latlng.lng.toFixed(4)}`);
+    });
+
+    document.getElementById("searchForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const q = document.getElementById("destInput").value.trim();
+      if (!q) return;
+      statusEl.textContent = `Searching "${q}"...`;
+      try {
+        const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`);
+        const data = await res.json();
+        if (!data.length) {
+          statusEl.textContent = `No results for "${q}".`;
+          return;
+        }
+        setDestination([parseFloat(data[0].lat), parseFloat(data[0].lon)], data[0].display_name.split(",")[0]);
+      } catch (err) {
+        statusEl.textContent = `Search error: ${err.message}`;
+      }
+    });
+
+    document.getElementById("btnGps").addEventListener("click", () => {
+      if (!navigator.geolocation) {
+        statusEl.textContent = "Geolocation not supported.";
+        return;
+      }
+      statusEl.textContent = "Locating via GPS...";
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          origin = [pos.coords.latitude, pos.coords.longitude];
+          riderMarker.setLatLng(origin);
+          map.setView(origin, 16);
+          miniMap.setView(origin, 16, { animate: false });
+          statusEl.textContent = `GPS locked: ${origin[0].toFixed(4)}, ${origin[1].toFixed(4)}`;
+          if (destination) fetchRoute();
+        },
+        (err) => { statusEl.textContent = `GPS error: ${err.message}`; },
+        { enableHighAccuracy: true }
+      );
+    });
+
+    async function setDestination(latlng, label) {
+      destination = latlng;
+      if (destMarker) map.removeLayer(destMarker);
+      destMarker = L.circleMarker(destination, {
+        radius: 7, color: "#fff", fillColor: "#e62e2d", fillOpacity: 1, weight: 2
+      }).addTo(map).bindPopup(label);
+      await fetchRoute();
+    }
+
+    async function fetchRoute() {
+      if (!destination) return;
+      statusEl.textContent = "Calculating cycling route (OSRM)...";
+      const url = `https://router.project-osrm.org/route/v1/cycling/${origin[1]},${origin[0]};${destination[1]},${destination[0]}?overview=full&geometries=geojson&steps=true`;
+      try {
+        const res = await fetch(url);
+        const data = await res.json();
+        if (!data.routes || !data.routes.length) {
+          statusEl.textContent = "No cycling route found.";
+          return;
+        }
+        const route = data.routes[0];
+        routeCoords = route.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
+        routeSteps = route.legs[0].steps || [];
+        riderIdx = 0;
+
+        if (routeLine) map.removeLayer(routeLine);
+        routeLine = L.polyline(routeCoords, {
+          color: "#ffffff", weight: 4, dashArray: "4 8", opacity: 0.95
+        }).addTo(map);
+        map.fitBounds(routeLine.getBounds(), { padding: [40, 40] });
+
+        syncMiniMapRoute();
+        const km = (route.distance / 1000).toFixed(2);
+        const mins = Math.max(1, Math.round(route.duration / 60));
+        statusEl.textContent = `Route ready: ${km} km (~${mins} min). Click "Start Ride" to navigate.`;
+        updateNavigationFrame();
+      } catch (err) {
+        statusEl.textContent = `Routing error: ${err.message}`;
+      }
+    }
+
+    function haversineM(a, b) {
+      const R = 6371000;
+      const toRad = (d) => (d * Math.PI) / 180;
+      const dLat = toRad(b[0] - a[0]);
+      const dLon = toRad(b[1] - a[1]);
+      const s = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a[0])) * Math.cos(toRad(b[0])) * Math.sin(dLon / 2) ** 2;
+      return 2 * R * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s));
+    }
+
+    function bearingDeg(a, b) {
+      const toRad = (d) => (d * Math.PI) / 180;
+      const dLon = toRad(b[1] - a[1]);
+      const y = Math.sin(dLon) * Math.cos(toRad(b[0]));
+      const x = Math.cos(toRad(a[0])) * Math.sin(toRad(b[0])) - Math.sin(toRad(a[0])) * Math.cos(toRad(b[0])) * Math.cos(dLon);
+      return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+    }
+
+    function mapOsrmManeuver(step) {
+      if (!step || !step.maneuver) return "S";
+      const { type, modifier } = step.maneuver;
+      if (type === "arrive") return "F";
+      if (!modifier) return "S";
+      if (modifier.includes("right")) return "R";
+      if (modifier.includes("left")) return "L";
+      return "S";
+    }
+
+    function drawArrow(cx, cy, t, fg) {
+      hudCtx.fillStyle = fg;
+      hudCtx.strokeStyle = fg;
+      if (t === "R") {
+        hudCtx.fillRect(cx - 2, cy - 2, 4, 13);
+        hudCtx.fillRect(cx - 2, cy - 2, 11, 4);
+        hudCtx.beginPath(); hudCtx.moveTo(cx + 9, cy - 6); hudCtx.lineTo(cx + 9, cy + 6); hudCtx.lineTo(cx + 15, cy); hudCtx.fill();
+      } else if (t === "L") {
+        hudCtx.fillRect(cx - 2, cy - 2, 4, 13);
+        hudCtx.fillRect(cx - 9, cy - 2, 11, 4);
+        hudCtx.beginPath(); hudCtx.moveTo(cx - 9, cy - 6); hudCtx.lineTo(cx - 9, cy + 6); hudCtx.lineTo(cx - 15, cy); hudCtx.fill();
+      } else if (t === "F") {
+        hudCtx.lineWidth = 2;
+        hudCtx.beginPath(); hudCtx.arc(cx, cy, 7, 0, Math.PI * 2); hudCtx.stroke();
+        hudCtx.beginPath(); hudCtx.arc(cx, cy, 3.5, 0, Math.PI * 2); hudCtx.fill();
+      } else {
+        hudCtx.fillRect(cx - 2, cy - 4, 4, 14);
+        hudCtx.beginPath(); hudCtx.moveTo(cx - 6, cy - 4); hudCtx.lineTo(cx + 6, cy - 4); hudCtx.lineTo(cx, cy - 11); hudCtx.fill();
+      }
+    }
+
+    function renderHud(pkt) {
+      const bg = invert ? "#0f1013" : "#f5f5f2";
+      const fg = invert ? "#f5f5f2" : "#111214";
+      hudCtx.clearRect(0, 0, 220, 220);
+
+      // Rotating North ("N") badge on the circular radar rim (center 110,120, r=80)
+      const rad = ((pkt.headingDeg) * Math.PI) / 180;
+      const northAngle = -Math.PI / 2 - rad;
+      const nx = 110 + Math.cos(northAngle) * 80;
+      const ny = 120 + Math.sin(northAngle) * 80;
+      hudCtx.fillStyle = fg;
+      hudCtx.beginPath();
+      hudCtx.arc(nx, ny, 8, 0, Math.PI * 2);
+      hudCtx.fill();
+      hudCtx.fillStyle = bg;
+      hudCtx.font = "bold 10px monospace";
+      hudCtx.textAlign = "center";
+      hudCtx.textBaseline = "middle";
+      hudCtx.fillText("N", nx, ny + 0.5);
+      hudCtx.textAlign = "left";
+      hudCtx.textBaseline = "alphabetic";
+
+      // Sharp Forza/GTA player chevron centered in radar
+      hudCtx.fillStyle = fg;
+      hudCtx.strokeStyle = bg;
+      hudCtx.lineWidth = 2.5;
+      hudCtx.beginPath();
+      hudCtx.moveTo(110, 118);
+      hudCtx.lineTo(100, 138);
+      hudCtx.lineTo(110, 133);
+      hudCtx.lineTo(120, 138);
+      hudCtx.closePath();
+      hudCtx.stroke();
+      hudCtx.fill();
+
+      // Top HUD: turn arrow + distance
+      drawArrow(20, 18, pkt.t, fg);
+      hudCtx.fillStyle = fg;
+      hudCtx.font = "bold 16px monospace";
+      const distText = pkt.d >= 1000 ? `${(pkt.d / 1000).toFixed(1)}km` : `${pkt.d}m`;
+      hudCtx.fillText(distText, 42, 24);
+
+      // Bottom HUD: speed + battery dots
+      hudCtx.font = "bold 11px monospace";
+      hudCtx.fillText(`${pkt.s} km/h`, 8, 213);
+      const bars = Math.max(0, Math.min(4, Math.floor(pkt.b / 25)));
+      hudCtx.strokeStyle = fg;
+      hudCtx.lineWidth = 1.5;
+      for (let i = 0; i < 4; i++) {
+        hudCtx.beginPath();
+        hudCtx.arc(182 + i * 9, 209, 2.8, 0, Math.PI * 2);
+        if (i < bars) hudCtx.fill(); else hudCtx.stroke();
+      }
+
+      shellEl.classList.toggle("glyph-active", pkt.g > 0);
+      turnBoxEl.innerHTML = `<strong>${pkt.t === "F" ? "Arrived" : `${distText} (${pkt.t})`}</strong>${pkt.street}`;
+    }
+
+    async function updateNavigationFrame() {
+      const cur = routeCoords.length >= 2
+        ? routeCoords[Math.min(riderIdx, routeCoords.length - 1)]
+        : origin;
+      const next = routeCoords.length >= 2
+        ? routeCoords[Math.min(riderIdx + 1, routeCoords.length - 1)]
+        : [origin[0] + 0.001, origin[1]];
+      const heading = routeCoords.length >= 2 ? bearingDeg(cur, next) : 0;
+
+      // Smoothly unwrap heading so 0/360 North crossings never spin backwards
+      smoothHeading = unwrapAngle(smoothHeading, heading);
+      miniMap.setView(cur, 16, { animate: true, duration: 0.45 });
+      miniMapTiltEl.style.transform = `rotateX(48deg) rotateZ(${-smoothHeading}deg)`;
+
+      let nextStep = routeSteps[routeSteps.length - 1];
+      let minStepDist = Infinity;
+      for (let i = 1; i < routeSteps.length; i++) {
+        const loc = routeSteps[i].maneuver.location;
+        const dist = haversineM(cur, [loc[1], loc[0]]);
+        if (dist > 8 && dist < minStepDist) {
+          minStepDist = dist;
+          nextStep = routeSteps[i];
+          break;
+        }
+      }
+      const distToTurn = Number.isFinite(minStepDist) ? Math.round(minStepDist) : 0;
+      const maneuver = routeCoords.length < 2 ? "S" : (riderIdx >= routeCoords.length - 1 ? "F" : mapOsrmManeuver(nextStep));
+      const street = (nextStep && nextStep.name) ? nextStep.name : (routeCoords.length < 2 ? "Click map to route" : "Follow dotted route");
+      const speed = rideTimer ? 22 : 0;
+      const glyph = maneuver === "F" ? 3 : (distToTurn <= 35 ? 2 : (distToTurn <= 80 ? 1 : 0));
+
+      const pkt = { t: maneuver, d: distToTurn, s: speed, b: 88, g: glyph, headingDeg: heading, street };
+      renderHud(pkt);
+
+      if (navChar) {
+        try {
+          await navChar.writeValueWithoutResponse(new TextEncoder().encode(JSON.stringify({
+            t: pkt.t, d: pkt.d, s: pkt.s, b: pkt.b, g: pkt.g, p: []
+          })));
+        } catch (err) {
+          statusEl.textContent = `BLE write error: ${err.message}`;
+        }
+      }
+      if (frameChar) {
+        await streamFrameToEsp32();
+      }
+    }
+
+    btnRide.addEventListener("click", () => {
+      if (!routeCoords.length) {
+        statusEl.textContent = "Click a destination on the map or search one first.";
+        return;
+      }
+      if (rideTimer) {
+        clearInterval(rideTimer);
+        rideTimer = null;
+        btnRide.textContent = "Start Ride";
+        statusEl.textContent = "Ride paused.";
+        return;
+      }
+      btnRide.textContent = "Stop Ride";
+      statusEl.textContent = "Navigating along live 3D route...";
+      rideTimer = setInterval(() => {
+        if (riderIdx < routeCoords.length - 1) {
+          riderIdx++;
+          const pos = routeCoords[riderIdx];
+          riderMarker.setLatLng(pos);
+          map.panTo(pos, { animate: true, duration: 0.5 });
+          updateNavigationFrame();
+        } else {
+          clearInterval(rideTimer);
+          rideTimer = null;
+          btnRide.textContent = "Start Ride";
+          statusEl.textContent = "Arrived at destination!";
+          updateNavigationFrame();
+        }
+      }, 700);
+    });
+
+    document.getElementById("btnInvert").addEventListener("click", () => {
+      invert = !invert;
+      epdScreenEl.classList.toggle("dark", invert);
+      document.getElementById("displayModeLabel").textContent = invert
+        ? '2.0" IPS LCD (DARK)'
+        : '1.54" E-INK (LIGHT)';
+      syncMiniMapRoute();
+      updateNavigationFrame();
+    });
+
+    document.getElementById("btnConnect").addEventListener("click", async () => {
+      if (!navigator.bluetooth) {
+        statusEl.textContent = "Web Bluetooth requires Chrome (Android or Desktop).";
+        return;
+      }
+      try {
+        statusEl.textContent = "Scanning for GhostMap...";
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ name: "GhostMap" }],
+          optionalServices: [SERVICE_UUID]
+        });
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        navChar = await service.getCharacteristic(NAV_CHAR_UUID);
+        frameChar = await service.getCharacteristic(FRAME_CHAR_UUID);
+        bleBadgeEl.textContent = "BLE: CONNECTED";
+        statusEl.textContent = `Connected to ${device.name} (1-bit RLE streaming ready)`;
+        device.addEventListener("gattserverdisconnected", () => {
+          navChar = null;
+          frameChar = null;
+          bleBadgeEl.textContent = "BLE: OFFLINE";
+        });
+        updateNavigationFrame();
+      } catch (err) {
+        statusEl.textContent = `BLE cancelled/failed: ${err.message}`;
+      }
+    });
+
+    updateNavigationFrame();
+  </script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "author": "Ghost Map",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-c3-devkitm-1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "board-ili9341-cap-touch", "id": "lcd", "top": -40, "left": 210, "attrs": {} },
+    { "type": "wokwi-led", "id": "glyph", "top": 120, "left": -80, "attrs": { "color": "white" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": 160, "left": -80, "attrs": { "value": "220" } }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "esp:3V3.1", "lcd:VCC", "red", [] ],
+    [ "esp:GND.1", "lcd:GND", "black", [] ],
+    [ "esp:7", "lcd:CS", "green", [] ],
+    [ "esp:2", "lcd:RST", "orange", [] ],
+    [ "esp:3", "lcd:D/C", "yellow", [] ],
+    [ "esp:6", "lcd:MOSI", "blue", [] ],
+    [ "esp:4", "lcd:SCK", "purple", [] ],
+    [ "esp:3V3.2", "lcd:LED", "red", [] ],
+    [ "esp:8", "r1:1", "white", [] ],
+    [ "r1:2", "glyph:A", "white", [] ],
+    [ "glyph:C", "esp:GND.2", "black", [] ]
+  ]
+}

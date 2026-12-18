@@ -1,0 +1,12 @@
+# Build artifacts
+firmware/build/
+firmware/.pio/
+firmware/wokwi-lcd.png
+*.bin
+*.elf
+*.map
+
+# OS & editor files
+.DS_Store
+.vscode/
+*.swp
