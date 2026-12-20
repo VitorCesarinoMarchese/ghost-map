@@ -15,7 +15,18 @@ A minimalist, Nothing Phone–inspired ESP32 bike mini-map computer with a high-
 
 ## Quick Start
 
-### 1. Companion App & E-Ink Simulator (No Hardware Needed)
+### 1. Mobile Companion App (Expo React Native — iOS, Android & Web)
+```bash
+cd mobile
+npm install
+npm start        # Scan QR in Expo Go, or press 'w' for Web / 'a' for Android / 'i' for iOS
+npm test         # Run BLE RLE, Strava polyline, and routing unit tests
+```
+- **Design:** Nothing Phone OS monochrome + chamfered paper/ink aesthetic inspired by the album cover (45° corner cut + registration dot, barcode stamp, hand-drawn ghost mascot, dot-matrix monospace HUD).
+- **Strava Integration:** Load saved Strava routes directly onto the map & ESP32, view recent activities, and upload recorded rides as GPX (includes built-in Demo Mode + Strava API v3 OAuth config in **CONFIG**).
+- **ESP32 BLE v1:** Live 200×200 1-bit E-Ink mirror, RLE frame streaming (`6e400004-...`), panel invert, and Glyph LED test modes.
+
+### 2. Browser E-Ink Simulator (No Hardware Needed)
 Open [`app/index.html`](./app/index.html) in Chrome (Android or Desktop):
 - Click **Toggle Ride Sim** to preview live 1 Hz dotted-line navigation on the 200×200 1-bit E-Ink simulator.
 - Once your ESP32 is flashed, click **Connect GhostMap** to stream navigation over Web Bluetooth.
