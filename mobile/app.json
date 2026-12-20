@@ -1,0 +1,55 @@
+{
+  "expo": {
+    "name": "Ghost Map",
+    "slug": "ghost-map",
+    "scheme": "ghostmap",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0A0A0B"
+    },
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.ghostmap.companion",
+      "infoPlist": {
+        "NSBluetoothAlwaysUsageDescription": "Ghost Map uses Bluetooth Low Energy to stream turn-by-turn navigation and 1-bit map frames to your ESP32 bike computer.",
+        "NSLocationWhenInUseUsageDescription": "Ghost Map uses your location to calculate cycling routes and stream live turn-by-turn navigation.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Ghost Map uses background location to continue navigating and recording rides for Strava while your phone is in your pocket."
+      }
+    },
+    "android": {
+      "package": "com.ghostmap.companion",
+      "adaptiveIcon": {
+        "backgroundColor": "#0A0A0B",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "permissions": [
+        "android.permission.BLUETOOTH",
+        "android.permission.BLUETOOTH_ADMIN",
+        "android.permission.BLUETOOTH_SCAN",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION"
+      ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-web-browser",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Ghost Map uses your location for cycling navigation and Strava ride recording."
+        }
+      ]
+    ]
+  }
+}
