@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   GHOST_BLE,
@@ -11,11 +12,12 @@ import {
 } from '../services/bleProtocol';
 import {
   bearingDeg,
-  fetchCyclingRoute,
-  geocodeDestination,
+  fetchCyclingRoutes,
   haversineM,
   projectPolylineToScreen,
+  searchDestinations,
   type CyclingRoute,
+  type GeocodedPlace,
   type LatLng,
   type RecordedTrackPoint,
 } from '../services/routing';
@@ -49,16 +51,20 @@ interface PersistedSettings {
 interface GhostMapContextValue {
   // Route & Navigation
   activeRoute: CyclingRoute;
+  routeAlternatives: CyclingRoute[];
   riderIdx: number;
   isRiding: boolean;
   headingDeg: number;
   navPacket: NavPacket;
   streetName: string;
   recordedPoints: RecordedTrackPoint[];
+  searchPlaces: (query: string, signal?: AbortSignal) => Promise<GeocodedPlace[]>;
+  routeToPlace: (place: GeocodedPlace) => Promise<string>;
   searchAndRoute: (query: string) => Promise<string>;
   toggleRide: () => void;
   resetRide: () => void;
-  selectRoute: (route: CyclingRoute) => void;
+  cancelRoute: () => void;
+  selectRoute: (route: CyclingRoute, alternatives?: CyclingRoute[]) => void;
 
   // BLE & Hardware
   bleState: BleConnectionState;
@@ -105,9 +111,11 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
   const [activeRoute, setActiveRoute] = useState<CyclingRoute>(() =>
     stravaRouteToCyclingRoute(DEMO_STRAVA_ROUTES[0])
   );
+  const [routeAlternatives, setRouteAlternatives] = useState<CyclingRoute[]>([]);
   const [riderIdx, setRiderIdx] = useState(0);
   const [isRiding, setIsRiding] = useState(false);
-  const [recordedPoints, setRecordedPoints] = useState<RecordedTrackPoint[]>([]);
+  const [appActive, setAppActive] = useState(true);
+  const recordedPointsRef = useRef<RecordedTrackPoint[]>([]);
 
   // BLE state
   const [bleState, setBleState] = useState<BleConnectionState>('simulated');
@@ -126,6 +134,14 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
   const [stravaActivities, setStravaActivities] = useState<StravaActivityItem[]>(DEMO_STRAVA_ACTIVITIES);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Pause active timers when app is backgrounded to conserve battery
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      setAppActive(state === 'active');
+    });
+    return () => sub.remove();
+  }, []);
 
   const pushLog = useCallback((msg: string) => {
     const ts = new Date().toTimeString().slice(0, 8);
@@ -211,9 +227,9 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     pushLog(`TX JSON ${json.length}B + RLE ${stats.rleBytes}B (${stats.chunkCount} chunks)`);
   }, [headingDeg, navPacket, pushLog, settings.invertDisplay]);
 
-  // Ride simulation loop
+  // Ride simulation loop (automatically paused in background to save battery)
   useEffect(() => {
-    if (!isRiding) {
+    if (!isRiding || !appActive) {
       if (timerRef.current) clearInterval(timerRef.current);
       timerRef.current = null;
       return;
@@ -230,10 +246,12 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
         const nextIdx = prev + 1;
         const pt = activeRoute.coords[nextIdx];
         if (pt) {
-          setRecordedPoints((pts) => [
-            ...pts,
-            { lat: pt.lat, lng: pt.lng, ele: 760 + (nextIdx % 7) * 2, time: new Date().toISOString() },
-          ]);
+          recordedPointsRef.current.push({
+            lat: pt.lat,
+            lng: pt.lng,
+            ele: 760 + (nextIdx % 7) * 2,
+            time: new Date().toISOString(),
+          });
         }
         return nextIdx;
       });
@@ -242,7 +260,7 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [activeRoute.coords, isRiding, pushLog, settings.refreshHz]);
+  }, [activeRoute.coords, appActive, isRiding, pushLog, settings.refreshHz]);
 
   const toggleRide = useCallback(() => {
     setIsRiding((prev) => {
@@ -255,33 +273,68 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
   const resetRide = useCallback(() => {
     setIsRiding(false);
     setRiderIdx(0);
-    setRecordedPoints([]);
+    recordedPointsRef.current = [];
     pushLog('RIDE RESET TO ORIGIN');
   }, [pushLog]);
 
+  const cancelRoute = useCallback(() => {
+    setIsRiding(false);
+    setRiderIdx(0);
+    setRouteAlternatives([]);
+    recordedPointsRef.current = [];
+    setActiveRoute({
+      id: 'idle',
+      name: 'NO ACTIVE ROUTE',
+      source: 'osrm',
+      distanceM: 0,
+      durationS: 0,
+      coords: [],
+      steps: [],
+    });
+    pushLog('ROUTE CANCELLED');
+  }, [pushLog]);
+
   const selectRoute = useCallback(
-    (route: CyclingRoute) => {
+    (route: CyclingRoute, alternatives?: CyclingRoute[]) => {
       setIsRiding(false);
       setActiveRoute(route);
+      if (alternatives !== undefined) {
+        setRouteAlternatives(alternatives);
+      }
       setRiderIdx(0);
-      setRecordedPoints([]);
+      recordedPointsRef.current = [];
       pushLog(`ROUTE LOADED: ${route.name.slice(0, 22)}`);
     },
     [pushLog]
   );
 
-  const searchAndRoute = useCallback(
-    async (query: string): Promise<string> => {
+  const searchPlaces = useCallback(
+    async (query: string, signal?: AbortSignal): Promise<GeocodedPlace[]> => {
       const trimmed = query.trim();
-      if (!trimmed) return 'Enter a destination first.';
-      const geo = await geocodeDestination(trimmed);
-      if (!geo) return 'Destination not found.';
-      const route = await fetchCyclingRoute(currentPos, geo.location, geo.name.toUpperCase());
-      if (!route) return 'No cycling route available.';
-      selectRoute(route);
-      return `Route ready: ${(route.distanceM / 1000).toFixed(1)} km`;
+      if (!trimmed) return [];
+      return searchDestinations(trimmed, currentPos, 6, signal);
+    },
+    [currentPos]
+  );
+
+  const routeToPlace = useCallback(
+    async (place: GeocodedPlace): Promise<string> => {
+      const routes = await fetchCyclingRoutes(currentPos, place.location, place.name.toUpperCase());
+      if (!routes.length) return 'No cycling route available.';
+      selectRoute(routes[0], routes);
+      const altText = routes.length > 1 ? ` (${routes.length} options)` : '';
+      return `Route ready: ${(routes[0].distanceM / 1000).toFixed(1)} km${altText}`;
     },
     [currentPos, selectRoute]
+  );
+
+  const searchAndRoute = useCallback(
+    async (query: string): Promise<string> => {
+      const places = await searchPlaces(query);
+      if (!places.length) return 'Destination not found.';
+      return routeToPlace(places[0]);
+    },
+    [routeToPlace, searchPlaces]
   );
 
   const connectBle = useCallback(
@@ -356,7 +409,7 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
   const loadStravaRoute = useCallback(
     (item: StravaRouteItem) => {
       const converted = stravaRouteToCyclingRoute(item);
-      selectRoute(converted);
+      selectRoute(converted, []);
     },
     [selectRoute]
   );
@@ -378,9 +431,10 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
 
   const syncRideToStrava = useCallback(async (): Promise<string> => {
     if (!stravaConnected) return 'Connect Strava first.';
+    const recorded = recordedPointsRef.current;
     const pts: RecordedTrackPoint[] =
-      recordedPoints.length >= 2
-        ? recordedPoints
+      recorded.length >= 2
+        ? recorded
         : activeRoute.coords.slice(0, Math.max(2, riderIdx + 1)).map((c, idx) => ({
             lat: c.lat,
             lng: c.lng,
@@ -413,43 +467,86 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     });
     pushLog(`STRAVA UPLOAD #${res.uploadId}`);
     return `Uploaded to Strava (#${res.uploadId})`;
-  }, [activeRoute, pushLog, recordedPoints, riderIdx, stravaConnected, stravaDemoMode, tokens]);
+  }, [activeRoute, pushLog, riderIdx, stravaConnected, stravaDemoMode, tokens]);
 
-  const value: GhostMapContextValue = {
-    activeRoute,
-    riderIdx,
-    isRiding,
-    headingDeg,
-    navPacket,
-    streetName,
-    recordedPoints,
-    searchAndRoute,
-    toggleRide,
-    resetRide,
-    selectRoute,
-    bleState,
-    invertDisplay: settings.invertDisplay,
-    glyphOverride,
-    lastFrameStats,
-    bleLogs,
-    connectBle,
-    disconnectBle,
-    toggleInvertDisplay,
-    triggerGlyphTest,
-    streamCurrentFrame,
-    stravaConnected,
-    stravaDemoMode,
-    athlete,
-    stravaRoutes,
-    stravaActivities,
-    connectStravaDemo,
-    disconnectStrava,
-    loadStravaRoute,
-    syncRideToStrava,
-    refreshStravaData,
-    settings,
-    updateSettings,
-  };
+  const value = useMemo<GhostMapContextValue>(
+    () => ({
+      activeRoute,
+      routeAlternatives,
+      riderIdx,
+      isRiding,
+      headingDeg,
+      navPacket,
+      streetName,
+      recordedPoints: recordedPointsRef.current,
+      searchPlaces,
+      routeToPlace,
+      searchAndRoute,
+      toggleRide,
+      resetRide,
+      cancelRoute,
+      selectRoute,
+      bleState,
+      invertDisplay: settings.invertDisplay,
+      glyphOverride,
+      lastFrameStats,
+      bleLogs,
+      connectBle,
+      disconnectBle,
+      toggleInvertDisplay,
+      triggerGlyphTest,
+      streamCurrentFrame,
+      stravaConnected,
+      stravaDemoMode,
+      athlete,
+      stravaRoutes,
+      stravaActivities,
+      connectStravaDemo,
+      disconnectStrava,
+      loadStravaRoute,
+      syncRideToStrava,
+      refreshStravaData,
+      settings,
+      updateSettings,
+    }),
+    [
+      activeRoute,
+      routeAlternatives,
+      riderIdx,
+      isRiding,
+      headingDeg,
+      navPacket,
+      streetName,
+      searchPlaces,
+      routeToPlace,
+      searchAndRoute,
+      toggleRide,
+      resetRide,
+      cancelRoute,
+      selectRoute,
+      bleState,
+      settings,
+      glyphOverride,
+      lastFrameStats,
+      bleLogs,
+      connectBle,
+      disconnectBle,
+      toggleInvertDisplay,
+      triggerGlyphTest,
+      streamCurrentFrame,
+      stravaConnected,
+      stravaDemoMode,
+      athlete,
+      stravaRoutes,
+      stravaActivities,
+      connectStravaDemo,
+      disconnectStrava,
+      loadStravaRoute,
+      syncRideToStrava,
+      refreshStravaData,
+      updateSettings,
+    ]
+  );
 
   return <GhostMapContext.Provider value={value}>{children}</GhostMapContext.Provider>;
 }

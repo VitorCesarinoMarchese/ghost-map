@@ -111,28 +111,174 @@ export function mapOsrmManeuver(type?: string, modifier?: string): ManeuverCode 
   return 'S';
 }
 
-export async function geocodeDestination(query: string): Promise<{ name: string; location: LatLng } | null> {
-  const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(query)}`;
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'GhostMapMobile/1.0' },
-  });
-  if (!res.ok) return null;
-  const data = (await res.json()) as Array<{ display_name: string; lat: string; lon: string }>;
-  if (!data.length) return null;
-  return {
-    name: data[0].display_name.split(',')[0],
-    location: { lat: Number(data[0].lat), lng: Number(data[0].lon) },
+export interface GeocodedPlace {
+  id: string;
+  name: string;
+  displayName: string;
+  category?: string;
+  location: LatLng;
+  distanceM?: number;
+}
+
+const GEOCODE_CACHE = new Map<string, GeocodedPlace[]>();
+const ROUTE_CACHE = new Map<string, CyclingRoute[]>();
+const MAX_CACHE_ENTRIES = 32;
+
+function cacheSet<T>(map: Map<string, T>, key: string, value: T) {
+  if (map.size >= MAX_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+interface PhotonFeature {
+  geometry?: { coordinates?: [number, number] };
+  properties?: {
+    osm_id?: number | string;
+    name?: string;
+    street?: string;
+    housenumber?: string;
+    district?: string;
+    city?: string;
+    state?: string;
+    osm_value?: string;
+    osm_key?: string;
   };
 }
 
-export async function fetchCyclingRoute(
+// Maps common cycling/location keywords to Nominatim bracketed OSM category queries
+const POI_KEYWORDS: Record<string, { tag: string; label: string }> = {
+  cafe: { tag: '[amenity=cafe]', label: 'CAFE' },
+  café: { tag: '[amenity=cafe]', label: 'CAFE' },
+  cafes: { tag: '[amenity=cafe]', label: 'CAFE' },
+  coffee: { tag: '[amenity=cafe]', label: 'CAFE' },
+  cafeteria: { tag: '[amenity=cafe]', label: 'CAFE' },
+  park: { tag: '[leisure=park]', label: 'PARK' },
+  parque: { tag: '[leisure=park]', label: 'PARK' },
+  bike: { tag: '[shop=bicycle]', label: 'BIKE SHOP' },
+  'bike shop': { tag: '[shop=bicycle]', label: 'BIKE SHOP' },
+  bicicletaria: { tag: '[shop=bicycle]', label: 'BIKE SHOP' },
+  bakery: { tag: '[shop=bakery]', label: 'BAKERY' },
+  padaria: { tag: '[shop=bakery]', label: 'BAKERY' },
+  water: { tag: '[shop=supermarket]', label: 'MARKET' },
+  mercado: { tag: '[shop=supermarket]', label: 'MARKET' },
+  supermarket: { tag: '[shop=supermarket]', label: 'MARKET' },
+  supermercado: { tag: '[shop=supermarket]', label: 'MARKET' },
+  restaurant: { tag: '[amenity=restaurant]', label: 'RESTAURANT' },
+  restaurante: { tag: '[amenity=restaurant]', label: 'RESTAURANT' },
+  pharmacy: { tag: '[amenity=pharmacy]', label: 'PHARMACY' },
+  farmacia: { tag: '[amenity=pharmacy]', label: 'PHARMACY' },
+  farmácia: { tag: '[amenity=pharmacy]', label: 'PHARMACY' },
+  bar: { tag: '[amenity=bar]', label: 'BAR' },
+  hospital: { tag: '[amenity=hospital]', label: 'HOSPITAL' },
+};
+
+export async function searchDestinations(
+  query: string,
+  near?: LatLng,
+  limit = 6,
+  signal?: AbortSignal
+): Promise<GeocodedPlace[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const lower = trimmed.toLowerCase();
+  const cacheKey = `${lower}|${near ? `${near.lat.toFixed(2)},${near.lng.toFixed(2)}` : 'none'}|${limit}`;
+  const cached = GEOCODE_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  const poi = POI_KEYWORDS[lower];
+  const params = new URLSearchParams({
+    format: 'json',
+    limit: String(Math.max(limit * 2, 12)),
+    addressdetails: '1',
+  });
+
+  if (poi && near) {
+    const dLng = 0.06;
+    const dLat = 0.05;
+    params.set('q', poi.tag);
+    params.set(
+      'viewbox',
+      `${(near.lng - dLng).toFixed(4)},${(near.lat + dLat).toFixed(4)},${(near.lng + dLng).toFixed(4)},${(near.lat - dLat).toFixed(4)}`
+    );
+    params.set('bounded', '1');
+  } else {
+    params.set('q', trimmed);
+    if (near) {
+      const dLng = 0.25;
+      const dLat = 0.2;
+      params.set(
+        'viewbox',
+        `${(near.lng - dLng).toFixed(4)},${(near.lat + dLat).toFixed(4)},${(near.lng + dLng).toFixed(4)},${(near.lat - dLat).toFixed(4)}`
+      );
+      params.set('bounded', '0');
+    }
+  }
+
+  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
+    headers: { 'User-Agent': 'GhostMapMobile/1.0' },
+    signal,
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as Array<{
+    place_id: number | string;
+    display_name: string;
+    name?: string;
+    type?: string;
+    lat: string;
+    lon: string;
+  }>;
+
+  const places: GeocodedPlace[] = [];
+  for (const item of data) {
+    const name = item.name?.trim() || item.display_name.split(',')[0].trim();
+    if (poi && !item.name?.trim()) continue; // skip unnamed polygons/nodes for category searches
+    const location = { lat: Number(item.lat), lng: Number(item.lon) };
+    places.push({
+      id: String(item.place_id),
+      name,
+      displayName: item.display_name,
+      category: poi?.label ?? item.type?.replace(/_/g, ' ').toUpperCase(),
+      location,
+      distanceM: near ? Math.round(haversineM(near, location)) : undefined,
+    });
+  }
+
+  if (near) {
+    places.sort((a, b) => (a.distanceM ?? Infinity) - (b.distanceM ?? Infinity));
+  }
+
+  const sliced = places.slice(0, limit);
+  cacheSet(GEOCODE_CACHE, cacheKey, sliced);
+  return sliced;
+}
+
+export async function geocodeDestination(
+  query: string,
+  near?: LatLng
+): Promise<{ name: string; location: LatLng } | null> {
+  const results = await searchDestinations(query, near, 1);
+  if (!results.length) return null;
+  return {
+    name: results[0].name,
+    location: results[0].location,
+  };
+}
+
+export async function fetchCyclingRoutes(
   origin: LatLng,
   destination: LatLng,
   label = 'Custom Cycling Route'
-): Promise<CyclingRoute | null> {
-  const url = `https://router.project-osrm.org/route/v1/cycling/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&steps=true`;
+): Promise<CyclingRoute[]> {
+  const cacheKey = `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)}->${destination.lat.toFixed(4)},${destination.lng.toFixed(4)}|${label}`;
+  const cached = ROUTE_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  const url = `https://router.project-osrm.org/route/v1/cycling/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
   const res = await fetch(url);
-  if (!res.ok) return null;
+  if (!res.ok) return [];
   const data = (await res.json()) as {
     routes?: Array<{
       distance: number;
@@ -147,26 +293,44 @@ export async function fetchCyclingRoute(
       }>;
     }>;
   };
-  if (!data.routes?.length) return null;
-  const r = data.routes[0];
-  const coords: LatLng[] = r.geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
-  const steps: RouteStep[] = (r.legs[0]?.steps ?? []).map((s) => ({
-    instruction: s.maneuver.type === 'arrive' ? 'Arrive at destination' : `${s.maneuver.modifier ?? 'Continue'} onto ${s.name || 'bike path'}`,
-    street: s.name || 'Bike Path',
-    maneuver: mapOsrmManeuver(s.maneuver.type, s.maneuver.modifier),
-    distanceM: Math.round(s.distance),
-    location: { lat: s.maneuver.location[1], lng: s.maneuver.location[0] },
-  }));
+  if (!data.routes?.length) return [];
 
-  return {
-    id: `osrm-${Date.now()}`,
-    name: label,
-    source: 'osrm',
-    distanceM: Math.round(r.distance),
-    durationS: Math.round(r.duration),
-    coords,
-    steps,
-  };
+  const now = Date.now();
+  const routes = data.routes.map((r, idx) => {
+    const coords: LatLng[] = r.geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
+    const steps: RouteStep[] = (r.legs[0]?.steps ?? []).map((s) => ({
+      instruction:
+        s.maneuver.type === 'arrive'
+          ? 'Arrive at destination'
+          : `${s.maneuver.modifier ?? 'Continue'} onto ${s.name || 'bike path'}`,
+      street: s.name || 'Bike Path',
+      maneuver: mapOsrmManeuver(s.maneuver.type, s.maneuver.modifier),
+      distanceM: Math.round(s.distance),
+      location: { lat: s.maneuver.location[1], lng: s.maneuver.location[0] },
+    }));
+
+    return {
+      id: `osrm-${now}-${idx}`,
+      name: idx === 0 ? label : `${label} (ALT ${idx})`,
+      source: 'osrm' as const,
+      distanceM: Math.round(r.distance),
+      durationS: Math.round(r.duration),
+      coords,
+      steps,
+    };
+  });
+
+  cacheSet(ROUTE_CACHE, cacheKey, routes);
+  return routes;
+}
+
+export async function fetchCyclingRoute(
+  origin: LatLng,
+  destination: LatLng,
+  label = 'Custom Cycling Route'
+): Promise<CyclingRoute | null> {
+  const routes = await fetchCyclingRoutes(origin, destination, label);
+  return routes[0] ?? null;
 }
 
 /**

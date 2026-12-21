@@ -61,20 +61,25 @@ export function serializeNavPacket(pkt: NavPacket): string {
 
 /**
  * Byte-level Run-Length Encoding: (count, byteValue) pairs, count in 1..255.
+ * Pre-allocates worst-case typed buffer to avoid JS array boxing & resizing.
  */
 export function rleEncode1Bit(frameBuf: Uint8Array): Uint8Array {
-  const out: number[] = [];
+  const len = frameBuf.length;
+  const out = new Uint8Array(len * 2);
+  let outIdx = 0;
   let i = 0;
-  while (i < frameBuf.length) {
+  while (i < len) {
     const val = frameBuf[i];
     let count = 1;
-    while (i + count < frameBuf.length && frameBuf[i + count] === val && count < 255) {
+    const maxCount = len - i < 255 ? len - i : 255;
+    while (count < maxCount && frameBuf[i + count] === val) {
       count++;
     }
-    out.push(count, val);
+    out[outIdx++] = count;
+    out[outIdx++] = val;
     i += count;
   }
-  return new Uint8Array(out);
+  return out.subarray(0, outIdx);
 }
 
 /**
@@ -148,57 +153,92 @@ export function buildFrameStreamChunks(
 /**
  * Pure TypeScript 200x200 1-bit monochrome framebuffer renderer.
  * Bit 1 = ink (black on light E-Ink, white on inverted IPS), MSB first.
+ * Uses integer midpoint circle & Bresenham-style line stepping (no Math.hypot).
  */
 export function renderNavTo1BitFrame(pkt: NavPacket, headingDeg: number): Uint8Array {
   const W = GHOST_BLE.FRAME_WIDTH;
   const H = GHOST_BLE.FRAME_HEIGHT;
+  const ROW_BYTES = W >> 3;
   const buf = new Uint8Array(GHOST_BLE.FRAME_BYTES);
 
-  const setPx = (x: number, y: number, on = true) => {
-    const ix = Math.round(x);
-    const iy = Math.round(y);
+  const setPx = (x: number, y: number) => {
+    const ix = x | 0;
+    const iy = y | 0;
     if (ix < 0 || ix >= W || iy < 0 || iy >= H) return;
-    const byteIdx = iy * (W / 8) + (ix >> 3);
-    const bitMask = 0x80 >> (ix & 7);
-    if (on) buf[byteIdx] |= bitMask;
-    else buf[byteIdx] &= ~bitMask;
+    buf[iy * ROW_BYTES + (ix >> 3)] |= 0x80 >> (ix & 7);
   };
 
-  const drawCircle = (cx: number, cy: number, r: number, filled = false) => {
-    for (let dy = -r; dy <= r; dy++) {
-      for (let dx = -r; dx <= r; dx++) {
-        const dist = Math.hypot(dx, dy);
-        if (filled ? dist <= r : Math.abs(dist - r) <= 0.7) {
-          setPx(cx + dx, cy + dy, true);
+  const drawCircleOutline = (cx: number, cy: number, r: number) => {
+    const icx = Math.round(cx);
+    const icy = Math.round(cy);
+    let x = Math.round(r);
+    let y = 0;
+    let err = 1 - x;
+    while (x >= y) {
+      setPx(icx + x, icy + y);
+      setPx(icx + y, icy + x);
+      setPx(icx - y, icy + x);
+      setPx(icx - x, icy + y);
+      setPx(icx - x, icy - y);
+      setPx(icx - y, icy - x);
+      setPx(icx + y, icy - x);
+      setPx(icx + x, icy - y);
+      y++;
+      if (err < 0) {
+        err += 2 * y + 1;
+      } else {
+        x--;
+        err += 2 * (y - x + 1);
+      }
+    }
+  };
+
+  const drawFilledCircle = (cx: number, cy: number, r: number) => {
+    const icx = Math.round(cx);
+    const icy = Math.round(cy);
+    const ir = Math.ceil(r);
+    const r2 = r * r;
+    for (let dy = -ir; dy <= ir; dy++) {
+      const dy2 = dy * dy;
+      for (let dx = -ir; dx <= ir; dx++) {
+        if (dx * dx + dy2 <= r2) {
+          setPx(icx + dx, icy + dy);
         }
       }
     }
   };
 
   const drawDottedLine = (x0: number, y0: number, x1: number, y1: number) => {
-    const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const steps = Math.max(Math.abs(dx), Math.abs(dy)) | 0;
     if (steps === 0) return;
+    const stepX = dx / steps;
+    const stepY = dy / steps;
+    let x = x0;
+    let y = y0;
     for (let i = 0; i <= steps; i++) {
-      if (Math.floor(i / 4) % 2 === 0) {
-        const t = i / steps;
-        const x = x0 + (x1 - x0) * t;
-        const y = y0 + (y1 - y0) * t;
-        setPx(x, y, true);
-        setPx(x + 1, y, true);
-        setPx(x, y + 1, true);
+      if ((i & 4) === 0) {
+        const ix = Math.round(x);
+        const iy = Math.round(y);
+        setPx(ix, iy);
+        setPx(ix + 1, iy);
+        setPx(ix, iy + 1);
       }
+      x += stepX;
+      y += stepY;
     }
   };
 
   // Radar outer ring (center 100, 112, r=74)
-  drawCircle(100, 112, 74, false);
+  drawCircleOutline(100, 112, 74);
 
   // North indicator dot on radar rim
   const rad = (headingDeg * Math.PI) / 180;
   const northAngle = -Math.PI / 2 - rad;
   const nx = 100 + Math.cos(northAngle) * 74;
   const ny = 112 + Math.sin(northAngle) * 74;
-  drawCircle(nx, ny, 5, true);
+  drawFilledCircle(nx, ny, 5);
 
   // Dotted route polyline
   for (let i = 0; i + 1 < pkt.p.length; i++) {
@@ -214,7 +254,8 @@ export function renderNavTo1BitFrame(pkt: NavPacket, headingDeg: number): Uint8A
   // Battery dots bottom-right
   const bars = Math.max(0, Math.min(4, Math.floor(pkt.b / 25)));
   for (let i = 0; i < 4; i++) {
-    drawCircle(164 + i * 9, 192, 2.5, i < bars);
+    if (i < bars) drawFilledCircle(164 + i * 9, 192, 2.5);
+    else drawCircleOutline(164 + i * 9, 192, 2.5);
   }
 
   return buf;
