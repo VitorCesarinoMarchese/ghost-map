@@ -14,7 +14,12 @@ interface EInkPreviewProps {
 /**
  * Live 200x200 1-Bit E-Ink / IPS Display Simulator mirroring the ESP32 screen.
  */
-export function EInkPreview({ pkt, headingDeg, invert = false, size = 200 }: EInkPreviewProps) {
+export const EInkPreview = React.memo(function EInkPreview({
+  pkt,
+  headingDeg,
+  invert = false,
+  size = 200,
+}: EInkPreviewProps) {
   const bg = invert ? '#0D0E11' : COLORS.paper;
   const fg = invert ? COLORS.paper : COLORS.ink;
   const glyphActive = pkt.g > 0;
@@ -112,7 +117,7 @@ export function EInkPreview({ pkt, headingDeg, invert = false, size = 200 }: EIn
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   chassis: {
