@@ -1,4 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from 'react';
 import {
   ActivityIndicator,
   Keyboard,
@@ -18,7 +25,13 @@ import {
 import { EInkPreview } from '../components/EInkPreview';
 import { MonochromeMap } from '../components/MonochromeMap';
 import { PaperResultsSheet } from '../components/PaperResultsSheet';
-import { useGhostMap } from '../context/GhostMapContext';
+import {
+  useGhostMapActions,
+  useGhostMapBleStatus,
+  useGhostMapNav,
+  useGhostMapRoute,
+  useGhostMapSettings,
+} from '../context/GhostMapContext';
 import type { GeocodedPlace } from '../services/routing';
 import { COLORS, FONTS } from '../theme/tokens';
 
@@ -30,166 +43,171 @@ const QUICK_CATEGORIES = [
   { label: 'WATER', query: 'mercado' },
 ] as const;
 
-export function MapScreen() {
-  const {
-    activeRoute,
-    routeAlternatives,
-    riderIdx,
-    isRiding,
-    headingDeg,
-    navPacket,
-    streetName,
-    bleState,
-    invertDisplay,
-    searchPlaces,
-    routeToPlace,
-    selectRoute,
-    toggleRide,
-    resetRide,
-    cancelRoute,
-    syncRideToStrava,
-  } = useGhostMap();
+interface SearchPanelHandle {
+  resetWithMessage: (msg: string) => void;
+  setStatus: (msg: string) => void;
+}
 
-  const [query, setQuery] = useState('');
-  const [searching, setSearching] = useState(false);
-  const [routingPlaceId, setRoutingPlaceId] = useState<string | null>(null);
-  const [candidates, setCandidates] = useState<GeocodedPlace[]>([]);
-  const [searchVersion, setSearchVersion] = useState(0);
-  const [statusText, setStatusText] = useState<string | null>(null);
-  const [mapPanning, setMapPanning] = useState(false);
-  const [activeChip, setActiveChip] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const skipNextAutoSearchRef = useRef(false);
-
-  const closeResultsSheet = () => {
-    setCandidates([]);
-  };
-
-  const runSearch = async (term: string, dismissKeyboard = true) => {
-    const cleaned = term.trim();
-    if (!cleaned) return;
-    if (dismissKeyboard) Keyboard.dismiss();
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setSearching(true);
-    setStatusText(`Searching "${cleaned}" near you...`);
-    try {
-      const places = await searchPlaces(cleaned, controller.signal);
-      if (controller.signal.aborted) return;
-      if (!places.length) {
-        closeResultsSheet();
-        setStatusText(`No places found for "${cleaned}". Try another name.`);
-      } else {
-        setCandidates(places);
-        setSearchVersion((v) => v + 1);
-        setStatusText(`${places.length} places near you — tap one to route:`);
-      }
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') return;
-      setStatusText('Network error while searching. Check connection.');
-    } finally {
-      if (!controller.signal.aborted) setSearching(false);
-    }
-  };
-
-  // Debounced live autocomplete as the user types (300ms)
-  useEffect(() => {
-    if (skipNextAutoSearchRef.current) {
-      skipNextAutoSearchRef.current = false;
-      return;
-    }
-    const trimmed = query.trim();
-    if (trimmed.length < 3) {
-      abortRef.current?.abort();
-      if (trimmed.length === 0) {
-        closeResultsSheet();
-        setStatusText(null);
-      }
-      return;
-    }
-    const timer = setTimeout(() => {
-      runSearch(trimmed, false);
-    }, 300);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query]);
-
-  const handlePickPlace = async (place: GeocodedPlace) => {
-    abortRef.current?.abort();
-    setRoutingPlaceId(place.id);
-    setStatusText(`Calculating cycling route to ${place.name}...`);
-    try {
-      const msg = await routeToPlace(place);
-      skipNextAutoSearchRef.current = true;
-      closeResultsSheet();
-      setQuery(place.name);
-      setStatusText(msg);
-    } catch {
-      setStatusText('Network error while calculating route.');
-    } finally {
-      setRoutingPlaceId(null);
-    }
-  };
-
-  const handleQuickChip = (label: string, term: string) => {
-    skipNextAutoSearchRef.current = true;
-    setActiveChip(label);
-    setQuery(term);
-    runSearch(term, true);
-  };
-
-  const handleClearSearch = () => {
-    abortRef.current?.abort();
-    setActiveChip(null);
-    setQuery('');
-    closeResultsSheet();
-    setStatusText(null);
-  };
-
-  const handleCancelRoute = () => {
-    cancelRoute();
-    setActiveChip(null);
-    setQuery('');
-    closeResultsSheet();
-    setStatusText('Route cleared. Search a destination to start.');
-  };
-
-  const handleSyncStrava = async () => {
-    const msg = await syncRideToStrava();
-    setStatusText(msg);
-  };
-
-  const hasRoute = activeRoute.coords.length > 0;
-  const distText = navPacket.d >= 1000 ? `${(navPacket.d / 1000).toFixed(1)} KM` : `${navPacket.d} M`;
-
+const MapTopBar = React.memo(function MapTopBar() {
+  const bleState = useGhostMapBleStatus();
   return (
-    <ScrollView
-      style={styles.screen}
-      contentContainerStyle={styles.content}
-      showsVerticalScrollIndicator={false}
-      scrollEnabled={!mapPanning}
-      keyboardShouldPersistTaps="handled"
-    >
-      {/* Compact Top Bar */}
-      <View style={styles.topBar}>
-        <View style={styles.brandRow}>
-          <GhostMascot size={22} />
-          <Text style={styles.brandTitle}>GHOST MAP</Text>
-        </View>
-        <View style={styles.blePill}>
-          <View
-            style={[
-              styles.bleDot,
-              { backgroundColor: bleState === 'disconnected' ? COLORS.ash : COLORS.nothingRed },
-            ]}
-          />
-          <Text style={styles.bleText}>BLE · {bleState.toUpperCase()}</Text>
-        </View>
+    <View style={styles.topBar}>
+      <View style={styles.brandRow}>
+        <GhostMascot size={22} />
+        <Text style={styles.brandTitle}>GHOST MAP</Text>
       </View>
+      <View style={styles.blePill}>
+        <View
+          style={[
+            styles.bleDot,
+            { backgroundColor: bleState === 'disconnected' ? COLORS.ash : COLORS.nothingRed },
+          ]}
+        />
+        <Text style={styles.bleText}>BLE · {bleState.toUpperCase()}</Text>
+      </View>
+    </View>
+  );
+});
 
-      {/* Focused Location Search Card + Overlaid Field-Notebook Results Sheet */}
+const SearchPanel = React.memo(
+  forwardRef<SearchPanelHandle, { isActive: boolean }>(function SearchPanel({ isActive }, ref) {
+    const { searchPlaces, routeToPlace } = useGhostMapActions();
+
+    const [query, setQuery] = useState('');
+    const [searching, setSearching] = useState(false);
+    const [routingPlaceId, setRoutingPlaceId] = useState<string | null>(null);
+    const [candidates, setCandidates] = useState<GeocodedPlace[]>([]);
+    const [searchVersion, setSearchVersion] = useState(0);
+    const [statusText, setStatusText] = useState<string | null>(null);
+    const [activeChip, setActiveChip] = useState<string | null>(null);
+    const abortRef = useRef<AbortController | null>(null);
+    const skipAutoSearchTermRef = useRef<string | null>(null);
+
+    const closeResultsSheet = useCallback(() => {
+      setCandidates([]);
+    }, []);
+
+    const cancelInFlightSearch = useCallback(() => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setSearching(false);
+    }, []);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        resetWithMessage(msg: string) {
+          skipAutoSearchTermRef.current = null;
+          cancelInFlightSearch();
+          setActiveChip(null);
+          setQuery('');
+          setCandidates([]);
+          setStatusText(msg);
+        },
+        setStatus(msg: string) {
+          setStatusText(msg);
+        },
+      }),
+      [cancelInFlightSearch]
+    );
+
+    const runSearch = useCallback(
+      async (term: string, dismissKeyboard = true) => {
+        const cleaned = term.trim();
+        if (!cleaned) return;
+        if (dismissKeyboard) Keyboard.dismiss();
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+
+        setSearching(true);
+        setStatusText(`Searching "${cleaned}" near you...`);
+        try {
+          const places = await searchPlaces(cleaned, controller.signal);
+          if (controller.signal.aborted || abortRef.current !== controller) return;
+          if (!places.length) {
+            closeResultsSheet();
+            setStatusText(`No places found for "${cleaned}". Try another name.`);
+          } else {
+            setCandidates(places);
+            setSearchVersion((v) => v + 1);
+            setStatusText(`${places.length} places near you — tap one to route:`);
+          }
+        } catch (err) {
+          if ((err instanceof Error && err.name === 'AbortError') || abortRef.current !== controller) return;
+          setStatusText('Network error while searching. Check connection.');
+        } finally {
+          if (abortRef.current === controller) {
+            abortRef.current = null;
+            setSearching(false);
+          }
+        }
+      },
+      [closeResultsSheet, searchPlaces]
+    );
+
+    // Debounced live autocomplete as the user types (300ms)
+    useEffect(() => {
+      const trimmed = query.trim();
+      if (skipAutoSearchTermRef.current !== null && trimmed === skipAutoSearchTermRef.current) {
+        skipAutoSearchTermRef.current = null;
+        return;
+      }
+      skipAutoSearchTermRef.current = null;
+      if (trimmed.length < 3) {
+        cancelInFlightSearch();
+        if (trimmed.length === 0) {
+          closeResultsSheet();
+          setStatusText(null);
+        }
+        return;
+      }
+      const timer = setTimeout(() => {
+        runSearch(trimmed, false);
+      }, 300);
+      return () => clearTimeout(timer);
+    }, [cancelInFlightSearch, closeResultsSheet, query, runSearch]);
+
+    const handlePickPlace = useCallback(
+      async (place: GeocodedPlace) => {
+        cancelInFlightSearch();
+        setRoutingPlaceId(place.id);
+        setStatusText(`Calculating cycling route to ${place.name}...`);
+        try {
+          const msg = await routeToPlace(place);
+          skipAutoSearchTermRef.current = place.name.trim();
+          closeResultsSheet();
+          setQuery(place.name);
+          setStatusText(msg);
+        } catch {
+          setStatusText('Network error while calculating route.');
+        } finally {
+          setRoutingPlaceId(null);
+        }
+      },
+      [cancelInFlightSearch, closeResultsSheet, routeToPlace]
+    );
+
+    const handleQuickChip = useCallback(
+      (label: string, term: string) => {
+        skipAutoSearchTermRef.current = term.trim();
+        setActiveChip(label);
+        setQuery(term);
+        runSearch(term, true);
+      },
+      [runSearch]
+    );
+
+    const handleClearSearch = useCallback(() => {
+      skipAutoSearchTermRef.current = null;
+      cancelInFlightSearch();
+      setActiveChip(null);
+      setQuery('');
+      closeResultsSheet();
+      setStatusText(null);
+    }, [cancelInFlightSearch, closeResultsSheet]);
+
+    return (
       <View style={styles.searchOverlayAnchor}>
         <ChamferCard variant="paper" dotColor={searching ? COLORS.nothingRed : COLORS.ink}>
           <Text style={styles.searchLabel}>WHERE TO?</Text>
@@ -266,23 +284,53 @@ export function MapScreen() {
           results={candidates}
           searchVersion={searchVersion}
           routingPlaceId={routingPlaceId}
+          isActive={isActive}
           onPickPlace={handlePickPlace}
           onClose={handleClearSearch}
         />
       </View>
+    );
+  })
+);
 
+const RouteTitleMark = React.memo(function RouteTitleMark({ label }: { label: string }) {
+  const { isRiding } = useGhostMapNav();
+  return <RegistrationMark label={label} dark active={isRiding} />;
+});
+
+const ActiveRouteSection = React.memo(function ActiveRouteSection({
+  isActive,
+  onCancelRoute,
+  onPanActiveChange,
+}: {
+  isActive: boolean;
+  onCancelRoute: () => void;
+  onPanActiveChange: (active: boolean) => void;
+}) {
+  const { activeRoute, routeAlternatives } = useGhostMapRoute();
+  const { selectRoute } = useGhostMapActions();
+
+  const hasRoute = activeRoute.coords.length > 0;
+
+  return (
+    <>
       {/* Active Route Header + Cancel */}
       <View style={styles.sectionHeader}>
         <View style={styles.routeTitleWrap}>
-          <RegistrationMark label={activeRoute.name} dark active={isRiding} />
+          {isActive ? (
+            <RouteTitleMark label={activeRoute.name} />
+          ) : (
+            <RegistrationMark label={activeRoute.name} dark />
+          )}
         </View>
         <View style={styles.sectionRight}>
           {hasRoute ? (
             <>
               <Text style={styles.metaText}>
-                {(activeRoute.distanceM / 1000).toFixed(1)} KM · {Math.max(1, Math.round(activeRoute.durationS / 60))}M
+                {(activeRoute.distanceM / 1000).toFixed(1)} KM ·{' '}
+                {Math.max(1, Math.round(activeRoute.durationS / 60))}M
               </Text>
-              <Pressable style={styles.cancelRouteBtn} onPress={handleCancelRoute}>
+              <Pressable style={styles.cancelRouteBtn} onPress={onCancelRoute}>
                 <Text style={styles.cancelRouteText}>✕ CANCEL</Text>
               </Pressable>
             </>
@@ -304,7 +352,8 @@ export function MapScreen() {
                 onPress={() => selectRoute(alt)}
               >
                 <Text style={[styles.altPillText, selected && styles.altPillTextActive]}>
-                  OPT {idx + 1} · {(alt.distanceM / 1000).toFixed(1)} KM · {Math.max(1, Math.round(alt.durationS / 60))}M
+                  OPT {idx + 1} · {(alt.distanceM / 1000).toFixed(1)} KM ·{' '}
+                  {Math.max(1, Math.round(alt.durationS / 60))}M
                 </Text>
               </Pressable>
             );
@@ -315,82 +364,138 @@ export function MapScreen() {
       {/* Interactive Dark Street Map */}
       <MonochromeMap
         route={activeRoute}
-        riderIdx={riderIdx}
+        isActive={isActive}
         height={270}
-        onPanActiveChange={setMapPanning}
+        onPanActiveChange={onPanActiveChange}
       />
+    </>
+  );
+});
 
-      {/* Turn-by-turn + Mini E-Ink Mirror */}
-      <ChamferCard variant="carbon" dotColor={isRiding ? COLORS.nothingRed : COLORS.ash}>
-        <View style={styles.hudRow}>
-          <View style={styles.hudStats}>
-            <Text style={styles.hudEyebrow}>
-              {!hasRoute ? 'NO ROUTE ACTIVE' : isRiding ? 'NAVIGATING · NEXT TURN' : 'READY TO RIDE'}
-            </Text>
-            <Text style={styles.hudBig}>{hasRoute ? distText : '—'}</Text>
-            <Text style={styles.hudStreet} numberOfLines={2}>
-              {!hasRoute
-                ? 'Search a place above or pick a Strava route'
-                : navPacket.t === 'F'
-                  ? 'ARRIVED AT DESTINATION'
-                  : `${navPacket.t} — ${streetName}`}
-            </Text>
+const RideHudCard = React.memo(function RideHudCard({
+  onSyncStrava,
+}: {
+  onSyncStrava: () => void;
+}) {
+  const { activeRoute } = useGhostMapRoute();
+  const { isRiding, headingDeg, navPacket, streetName } = useGhostMapNav();
+  const { invertDisplay } = useGhostMapSettings();
+  const { toggleRide, resetRide } = useGhostMapActions();
 
-            <View style={styles.telemetryGrid}>
-              <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryLabel}>SPEED</Text>
-                <Text style={styles.telemetryVal}>{navPacket.s} KM/H</Text>
-              </View>
-              <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryLabel}>HDG</Text>
-                <Text style={styles.telemetryVal}>{headingDeg}°</Text>
-              </View>
+  const hasRoute = activeRoute.coords.length > 0;
+  const distText = navPacket.d >= 1000 ? `${(navPacket.d / 1000).toFixed(1)} KM` : `${navPacket.d} M`;
+
+  return (
+    <ChamferCard variant="carbon" dotColor={isRiding ? COLORS.nothingRed : COLORS.ash}>
+      <View style={styles.hudRow}>
+        <View style={styles.hudStats}>
+          <Text style={styles.hudEyebrow}>
+            {!hasRoute ? 'NO ROUTE ACTIVE' : isRiding ? 'NAVIGATING · NEXT TURN' : 'READY TO RIDE'}
+          </Text>
+          <Text style={styles.hudBig}>{hasRoute ? distText : '—'}</Text>
+          <Text style={styles.hudStreet} numberOfLines={2}>
+            {!hasRoute
+              ? 'Search a place above or pick a Strava route'
+              : navPacket.t === 'F'
+                ? 'ARRIVED AT DESTINATION'
+                : `${navPacket.t} — ${streetName}`}
+          </Text>
+
+          <View style={styles.telemetryGrid}>
+            <View style={styles.telemetryCell}>
+              <Text style={styles.telemetryLabel}>SPEED</Text>
+              <Text style={styles.telemetryVal}>{navPacket.s} KM/H</Text>
+            </View>
+            <View style={styles.telemetryCell}>
+              <Text style={styles.telemetryLabel}>HDG</Text>
+              <Text style={styles.telemetryVal}>{headingDeg}°</Text>
             </View>
           </View>
-
-          <EInkPreview pkt={navPacket} headingDeg={headingDeg} invert={invertDisplay} size={114} />
         </View>
 
-        <DottedDivider dark />
+        <EInkPreview pkt={navPacket} headingDeg={headingDeg} invert={invertDisplay} size={114} />
+      </View>
 
-        {/* Ride Controls */}
-        <View style={styles.controlsRow}>
-          <Pressable
+      <DottedDivider dark />
+
+      {/* Ride Controls */}
+      <View style={styles.controlsRow}>
+        <Pressable
+          style={[
+            styles.controlBtn,
+            !hasRoute
+              ? styles.controlBtnDisabled
+              : isRiding
+                ? styles.controlBtnDanger
+                : styles.controlBtnPrimary,
+          ]}
+          onPress={toggleRide}
+          disabled={!hasRoute}
+        >
+          <Text
             style={[
-              styles.controlBtn,
-              !hasRoute
-                ? styles.controlBtnDisabled
-                : isRiding
-                  ? styles.controlBtnDanger
-                  : styles.controlBtnPrimary,
+              styles.controlBtnText,
+              !hasRoute || isRiding ? styles.controlBtnTextLight : styles.controlBtnTextDark,
             ]}
-            onPress={toggleRide}
-            disabled={!hasRoute}
           >
-            <Text
-              style={[
-                styles.controlBtnText,
-                !hasRoute || isRiding ? styles.controlBtnTextLight : styles.controlBtnTextDark,
-              ]}
-            >
-              {isRiding ? '■ PAUSE RIDE' : '▶ START RIDE'}
-            </Text>
-          </Pressable>
+            {isRiding ? '■ PAUSE RIDE' : '▶ START RIDE'}
+          </Text>
+        </Pressable>
 
-          <Pressable style={styles.controlBtnGhost} onPress={resetRide} disabled={!hasRoute}>
-            <Text style={styles.controlBtnTextLight}>RESET</Text>
-          </Pressable>
+        <Pressable style={styles.controlBtnGhost} onPress={resetRide} disabled={!hasRoute}>
+          <Text style={styles.controlBtnTextLight}>RESET</Text>
+        </Pressable>
 
-          <Pressable style={styles.controlBtnGhost} onPress={handleSyncStrava} disabled={!hasRoute}>
-            <Text style={[styles.controlBtnTextLight, { color: COLORS.stravaAccent }]}>
-              ↑ STRAVA
-            </Text>
-          </Pressable>
-        </View>
-      </ChamferCard>
+        <Pressable style={styles.controlBtnGhost} onPress={onSyncStrava} disabled={!hasRoute}>
+          <Text style={[styles.controlBtnTextLight, { color: COLORS.stravaAccent }]}>
+            ↑ STRAVA
+          </Text>
+        </Pressable>
+      </View>
+    </ChamferCard>
+  );
+});
+
+export const MapScreen = React.memo(function MapScreen({ isActive = true }: { isActive?: boolean }) {
+  const { cancelRoute, syncRideToStrava } = useGhostMapActions();
+  const [mapPanning, setMapPanning] = useState(false);
+  const searchRef = useRef<SearchPanelHandle | null>(null);
+
+  // All 4 child sections are React.memo with stable callbacks, so toggling scrollEnabled
+  // updates only ScrollView without re-rendering the map, search panel, or HUD.
+  const handlePanActiveChange = useCallback((active: boolean) => {
+    setMapPanning(active);
+  }, []);
+
+  const handleCancelRoute = useCallback(() => {
+    cancelRoute();
+    searchRef.current?.resetWithMessage('Route cleared. Search a destination to start.');
+  }, [cancelRoute]);
+
+  const handleSyncStrava = useCallback(async () => {
+    const msg = await syncRideToStrava();
+    searchRef.current?.setStatus(msg);
+  }, [syncRideToStrava]);
+
+  return (
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={styles.content}
+      showsVerticalScrollIndicator={false}
+      scrollEnabled={!mapPanning}
+      keyboardShouldPersistTaps="handled"
+    >
+      <MapTopBar />
+      <SearchPanel ref={searchRef} isActive={isActive} />
+      <ActiveRouteSection
+        isActive={isActive}
+        onCancelRoute={handleCancelRoute}
+        onPanActiveChange={handlePanActiveChange}
+      />
+      {isActive && <RideHudCard onSyncStrava={handleSyncStrava} />}
     </ScrollView>
   );
-}
+});
 
 const styles = StyleSheet.create({
   screen: {
@@ -548,98 +653,6 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.mono,
     fontSize: 10,
     color: COLORS.inkText,
-  },
-  resultsSheet: {
-    marginTop: 8,
-    backgroundColor: '#FAF9F5',
-    borderWidth: 1,
-    borderColor: 'rgba(10, 10, 11, 0.22)',
-    paddingHorizontal: 10,
-    paddingBottom: 6,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.14,
-    shadowRadius: 6,
-    elevation: 3,
-  },
-  paperCrease: {
-    height: 3,
-    marginHorizontal: -10,
-    marginBottom: 2,
-    backgroundColor: 'rgba(10, 10, 11, 0.08)',
-  },
-  paperFooter: {
-    alignItems: 'flex-end',
-    paddingTop: 6,
-  },
-  paperPageTag: {
-    fontFamily: FONTS.mono,
-    fontSize: 8,
-    color: COLORS.ashDark,
-    letterSpacing: 1.2,
-  },
-  resultItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingVertical: 9,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(10, 10, 11, 0.14)',
-  },
-  resultMain: {
-    flex: 1,
-  },
-  resultTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  resultName: {
-    fontFamily: FONTS.mono,
-    fontSize: 11,
-    fontWeight: '700',
-    color: COLORS.inkText,
-    flexShrink: 1,
-  },
-  resultCat: {
-    fontFamily: FONTS.mono,
-    fontSize: 8,
-    fontWeight: '700',
-    color: COLORS.ashDark,
-    borderWidth: 1,
-    borderColor: 'rgba(10, 10, 11, 0.25)',
-    paddingHorizontal: 4,
-    paddingVertical: 1,
-  },
-  resultSub: {
-    fontFamily: FONTS.mono,
-    fontSize: 9,
-    color: COLORS.ashDark,
-    marginTop: 2,
-  },
-  resultRight: {
-    alignItems: 'flex-end',
-    gap: 4,
-  },
-  resultDist: {
-    fontFamily: FONTS.mono,
-    fontSize: 10,
-    fontWeight: '700',
-    color: COLORS.nothingRed,
-  },
-  goPill: {
-    backgroundColor: COLORS.ink,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-  },
-  goPillText: {
-    fontFamily: FONTS.mono,
-    fontSize: 9,
-    fontWeight: '700',
-    color: COLORS.paper,
-    letterSpacing: 0.8,
   },
   sectionHeader: {
     flexDirection: 'row',

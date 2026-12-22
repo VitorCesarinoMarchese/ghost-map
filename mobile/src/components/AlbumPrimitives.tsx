@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
-import Svg, { Circle, Path, Rect } from 'react-native-svg';
+import Svg, { Path } from 'react-native-svg';
 import { COLORS, FONTS } from '../theme/tokens';
 
 interface ChamferCardProps {
@@ -14,8 +14,9 @@ interface ChamferCardProps {
 /**
  * Signature card inspired by the album cover's chamfered bottom-right frame
  * with the circular registration dot sitting in the negative corner space.
+ * Rendered with pure native views (zero SVG overhead).
  */
-export function ChamferCard({
+export const ChamferCard = React.memo(function ChamferCard({
   children,
   variant = 'paper',
   showCornerDot = true,
@@ -25,7 +26,6 @@ export function ChamferCard({
   const isPaper = variant === 'paper';
   const bg = isPaper ? COLORS.paper : COLORS.carbon;
   const border = isPaper ? COLORS.ink : COLORS.carbonBorder;
-  const cutFill = COLORS.ink;
   const resolvedDot = dotColor ?? (isPaper ? COLORS.paper : COLORS.nothingRed);
 
   return (
@@ -41,18 +41,18 @@ export function ChamferCard({
       >
         {children}
 
-        {/* Bottom-right 45° chamfer cutout */}
+        {/* Bottom-right 45° chamfer cutout (pure Views, no native SVG canvas) */}
         <View style={styles.chamferCutout} pointerEvents="none">
-          <Svg width={28} height={28} viewBox="0 0 28 28">
-            <Path d="M28 0 L28 28 L0 28 Z" fill={cutFill} />
-            <Path d="M0 28 L28 0" stroke={border} strokeWidth={1.2} />
-            {showCornerDot && <Circle cx={21} cy={21} r={4} fill={resolvedDot} />}
-          </Svg>
+          <View style={styles.chamferTriangle} />
+          <View style={[styles.chamferEdge, { backgroundColor: border }]} />
+          {showCornerDot && (
+            <View style={[styles.chamferDot, { backgroundColor: resolvedDot }]} />
+          )}
         </View>
       </View>
     </View>
   );
-}
+});
 
 interface GhostMascotProps {
   size?: number;
@@ -63,7 +63,11 @@ interface GhostMascotProps {
 /**
  * Hand-drawn ink ghost blending the Ghost Map identity with the album cover's ghost.
  */
-export function GhostMascot({ size = 44, inverted = false, dotted = false }: GhostMascotProps) {
+export const GhostMascot = React.memo(function GhostMascot({
+  size = 44,
+  inverted = false,
+  dotted = false,
+}: GhostMascotProps) {
   const fill = inverted ? COLORS.ink : COLORS.paper;
   const stroke = inverted ? COLORS.paper : COLORS.ink;
 
@@ -89,7 +93,7 @@ export function GhostMascot({ size = 44, inverted = false, dotted = false }: Gho
       />
     </Svg>
   );
-}
+});
 
 interface BarcodeStripProps {
   code?: string;
@@ -98,32 +102,51 @@ interface BarcodeStripProps {
   height?: number;
 }
 
+const BARCODE_WEIGHTS = [2, 1, 3, 1, 2, 2, 1, 4, 1, 1, 3, 2, 1, 2, 1, 3, 1, 2, 2, 1, 3, 1, 2] as const;
+
 /**
  * Crisp EAN-style barcode referencing the album cover's top-right barcode stamp.
+ * Rendered with pure native views instead of SVG rectangles.
  */
-export function BarcodeStrip({
+export const BarcodeStrip = React.memo(function BarcodeStrip({
   code = '6000980911046',
   color = COLORS.ink,
   width = 110,
   height = 24,
 }: BarcodeStripProps) {
-  const bars = [2, 1, 3, 1, 2, 2, 1, 4, 1, 1, 3, 2, 1, 2, 1, 3, 1, 2, 2, 1, 3, 1, 2];
-  let cursor = 0;
+  const segments = useMemo(() => {
+    const out: Array<{ left: number; barW: number }> = [];
+    let cursor = 0;
+    for (let idx = 0; idx < BARCODE_WEIGHTS.length; idx++) {
+      const w = BARCODE_WEIGHTS[idx];
+      if (cursor > width) break;
+      out.push({ left: cursor, barW: w * 1.4 });
+      cursor += w * 2.1 + 2.2;
+    }
+    return out;
+  }, [width]);
 
   return (
     <View style={styles.barcodeContainer}>
-      <Svg width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
-        {bars.map((w, idx) => {
-          const x = cursor;
-          cursor += w * 2.1 + 2.2;
-          if (x > width) return null;
-          return <Rect key={idx} x={x} y={0} width={w * 1.4} height={height} fill={color} />;
-        })}
-      </Svg>
+      <View style={{ width, height, position: 'relative', overflow: 'hidden' }}>
+        {segments.map((seg, idx) => (
+          <View
+            key={idx}
+            style={{
+              position: 'absolute',
+              left: seg.left,
+              top: 0,
+              width: seg.barW,
+              height,
+              backgroundColor: color,
+            }}
+          />
+        ))}
+      </View>
       <Text style={[styles.barcodeText, { color }]}>{code} &gt;</Text>
     </View>
   );
-}
+});
 
 interface RegistrationMarkProps {
   label: string;
@@ -131,7 +154,11 @@ interface RegistrationMarkProps {
   dark?: boolean;
 }
 
-export function RegistrationMark({ label, active = false, dark = false }: RegistrationMarkProps) {
+export const RegistrationMark = React.memo(function RegistrationMark({
+  label,
+  active = false,
+  dark = false,
+}: RegistrationMarkProps) {
   return (
     <View style={styles.regRow}>
       <View
@@ -156,9 +183,9 @@ export function RegistrationMark({ label, active = false, dark = false }: Regist
       </Text>
     </View>
   );
-}
+});
 
-export function DottedDivider({ dark = false }: { dark?: boolean }) {
+export const DottedDivider = React.memo(function DottedDivider({ dark = false }: { dark?: boolean }) {
   return (
     <View
       style={[
@@ -167,7 +194,7 @@ export function DottedDivider({ dark = false }: { dark?: boolean }) {
       ]}
     />
   );
-}
+});
 
 const styles = StyleSheet.create({
   chamferWrapper: {
@@ -186,6 +213,31 @@ const styles = StyleSheet.create({
     bottom: -1,
     width: 28,
     height: 28,
+    overflow: 'hidden',
+  },
+  chamferTriangle: {
+    width: 0,
+    height: 0,
+    borderBottomWidth: 28,
+    borderLeftWidth: 28,
+    borderBottomColor: COLORS.ink,
+    borderLeftColor: 'transparent',
+  },
+  chamferEdge: {
+    position: 'absolute',
+    width: 40,
+    height: 1.3,
+    left: -6,
+    top: 13.35,
+    transform: [{ rotate: '-45deg' }],
+  },
+  chamferDot: {
+    position: 'absolute',
+    right: 3,
+    bottom: 3,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
   barcodeContainer: {
     alignItems: 'flex-end',

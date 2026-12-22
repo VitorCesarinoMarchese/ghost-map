@@ -24,8 +24,41 @@ const B_H = PAGE_H - A_H;
 const CLAMP = 'clamp' as const;
 const COS_IN = [0, 15, 30, 45, 60, 75, 90];
 const COS_OUT = [1, 0.966, 0.866, 0.707, 0.5, 0.259, 0.001];
+const PUNCH_DOTS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] as const;
+const EMPTY_SLOTS = [0, 1, 2, 3, 4] as const;
 
 type GradientStop = [offset: number, color: string, opacity: number];
+
+const SHADE_STOPS = {
+  aCast: [
+    [0, '#000', 0],
+    [0.55, '#000', 0.05],
+    [1, '#000', 0.3],
+  ] as GradientStop[],
+  bFront: [
+    [0, '#000', 0.35],
+    [1, '#000', 0.12],
+  ] as GradientStop[],
+  bBack: [
+    [0, '#000', 0.38],
+    [1, '#000', 0.1],
+  ] as GradientStop[],
+  castFringe: [
+    [0, '#000', 0],
+    [0.82, '#000', 0.06],
+    [0.96, '#000', 0.26],
+    [1, '#000', 0],
+  ] as GradientStop[],
+  turnSheen: [
+    [0, '#fff', 0.45],
+    [0.35, '#fff', 0],
+    [1, '#fff', 0],
+  ] as GradientStop[],
+  turnTilt: [
+    [0, '#000', 0.1],
+    [1, '#000', 0.45],
+  ] as GradientStop[],
+};
 
 interface PageData {
   items: GeocodedPlace[];
@@ -36,11 +69,12 @@ interface PaperResultsSheetProps {
   results: GeocodedPlace[];
   searchVersion: number;
   routingPlaceId: string | null;
+  isActive?: boolean;
   onPickPlace: (place: GeocodedPlace) => void;
   onClose: () => void;
 }
 
-function Shade({
+const Shade = React.memo(function Shade({
   id,
   stops,
   style,
@@ -63,19 +97,19 @@ function Shade({
       </Svg>
     </Animated.View>
   );
-}
+});
 
-function BindingStrip() {
+const BindingStrip = React.memo(function BindingStrip() {
   return (
     <View pointerEvents="none" style={styles.bindingBar}>
-      {Array.from({ length: 12 }).map((_, i) => (
+      {PUNCH_DOTS.map((i) => (
         <View key={i} style={styles.punchDot} />
       ))}
     </View>
   );
-}
+});
 
-function PageContent({
+const PageContent = React.memo(function PageContent({
   page,
   routingPlaceId,
   onPickPlace,
@@ -88,14 +122,14 @@ function PageContent({
   onClose: () => void;
   interactive?: boolean;
 }) {
-  const visibleItems = page.items.slice(0, ROWS);
-  const emptyRows = Math.max(0, ROWS - visibleItems.length);
+  const visibleCount = Math.min(page.items.length, ROWS);
+  const emptyCount = ROWS - visibleCount;
 
   return (
     <View style={styles.pageSurface} pointerEvents={interactive ? 'auto' : 'none'}>
-      <View style={{ height: TOP_H }} />
+      <View style={styles.topSpacer} />
 
-      {visibleItems.map((place) => {
+      {page.items.slice(0, ROWS).map((place) => {
         const distLabel =
           place.distanceM === undefined
             ? ''
@@ -141,9 +175,10 @@ function PageContent({
       })}
 
       {/* Ruled notebook lines for short result lists so page height stays fixed */}
-      {Array.from({ length: emptyRows }).map((_, idx) => (
-        <View key={`empty-${idx}`} style={styles.emptyRow} />
-      ))}
+      {emptyCount > 0 &&
+        EMPTY_SLOTS.slice(0, emptyCount).map((idx) => (
+          <View key={`empty-${idx}`} style={styles.emptyRow} />
+        ))}
 
       {/* Subtle permanent horizontal fold crease */}
       <View pointerEvents="none" style={[styles.creaseLine, { top: A_H }]} />
@@ -158,9 +193,9 @@ function PageContent({
       </View>
     </View>
   );
-}
+});
 
-function Slice({
+const Slice = React.memo(function Slice({
   page,
   offset,
   h,
@@ -188,17 +223,19 @@ function Slice({
       </View>
     </View>
   );
-}
+});
 
 /**
  * Tactile field-notebook overlay:
  * - Unfolds from a horizontal mid-crease when opening from closed.
  * - Turns the previous physical page up and over the top binding on subsequent searches.
+ * - Suppresses animations and haptics while the Map tab is hidden.
  */
-export function PaperResultsSheet({
+export const PaperResultsSheet = React.memo(function PaperResultsSheet({
   results,
   searchVersion,
   routingPlaceId,
+  isActive = true,
   onPickPlace,
   onClose,
 }: PaperResultsSheetProps) {
@@ -208,6 +245,8 @@ export function PaperResultsSheet({
 
   const pageRef = useRef<PageData>({ items: [], n: 1 });
   const phaseRef = useRef<'closed' | 'unfolding' | 'open' | 'turning' | 'closing'>('closed');
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
   const genRef = useRef(0);
   const hapticTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -226,10 +265,62 @@ export function PaperResultsSheet({
     };
   }, []);
 
+  // Cancel any in-flight fold animation & delayed haptic when the Map tab becomes hidden
+  useEffect(() => {
+    if (isActive) return;
+    if (hapticTimerRef.current) {
+      clearTimeout(hapticTimerRef.current);
+      hapticTimerRef.current = null;
+    }
+    if (phaseRef.current === 'unfolding' || phaseRef.current === 'turning') {
+      genRef.current++;
+      turnAnim.stopAnimation();
+      flapAnim.stopAnimation();
+      placeAnim.stopAnimation();
+      setOutgoing(null);
+      placeAnim.setValue(1);
+      flapAnim.setValue(0);
+      turnAnim.setValue(0);
+      setPhaseSync('open');
+    } else if (phaseRef.current === 'closing') {
+      genRef.current++;
+      turnAnim.stopAnimation();
+      flapAnim.stopAnimation();
+      placeAnim.stopAnimation();
+      setOutgoing(null);
+      setPhaseSync('closed');
+    }
+  }, [isActive, flapAnim, placeAnim, turnAnim]);
+
   useEffect(() => {
     if (hapticTimerRef.current) {
       clearTimeout(hapticTimerRef.current);
       hapticTimerRef.current = null;
+    }
+
+    // While hidden, update sheet state silently without animations or haptics
+    if (!isActiveRef.current) {
+      genRef.current++;
+      turnAnim.stopAnimation();
+      flapAnim.stopAnimation();
+      placeAnim.stopAnimation();
+      setOutgoing(null);
+      if (results.length === 0) {
+        setPhaseSync('closed');
+      } else {
+        const nextN =
+          phaseRef.current === 'closed' || phaseRef.current === 'closing'
+            ? 1
+            : pageRef.current.n + 1;
+        const nextPage: PageData = { items: results, n: nextN };
+        pageRef.current = nextPage;
+        setPage(nextPage);
+        placeAnim.setValue(1);
+        flapAnim.setValue(0);
+        turnAnim.setValue(0);
+        setPhaseSync('open');
+      }
+      return;
     }
 
     if (results.length === 0) {
@@ -301,7 +392,9 @@ export function PaperResultsSheet({
       });
 
       hapticTimerRef.current = setTimeout(() => {
-        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+        if (isActiveRef.current) {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+        }
       }, 420);
     } else {
       // 2. Already open: turn the previous page up and over the top binding
@@ -371,11 +464,7 @@ export function PaperResultsSheet({
             />
             <Shade
               id="aCast"
-              stops={[
-                [0, '#000', 0],
-                [0.55, '#000', 0.05],
-                [1, '#000', 0.3],
-              ]}
+              stops={SHADE_STOPS.aCast}
               style={{
                 opacity: flapAnim.interpolate({
                   inputRange: [0, 45, 90, 130, 180],
@@ -428,10 +517,7 @@ export function PaperResultsSheet({
               />
               <Shade
                 id="bFront"
-                stops={[
-                  [0, '#000', 0.35],
-                  [1, '#000', 0.12],
-                ]}
+                stops={SHADE_STOPS.bFront}
                 style={{
                   opacity: flapAnim.interpolate({
                     inputRange: [-8, 0, 45, 90],
@@ -463,10 +549,7 @@ export function PaperResultsSheet({
               </View>
               <Shade
                 id="bBack"
-                stops={[
-                  [0, '#000', 0.38],
-                  [1, '#000', 0.1],
-                ]}
+                stops={SHADE_STOPS.bBack}
                 style={{
                   opacity: flapAnim.interpolate({
                     inputRange: [90, 130, 180],
@@ -483,8 +566,8 @@ export function PaperResultsSheet({
       ) : (
         <View style={{ height: PAGE_H }}>
           {/* Stacked pad edges peeking out bottom-right */}
-          <View style={[styles.stackEdge, { top: 6, left: 6, right: -6, bottom: -6 }]} />
-          <View style={[styles.stackEdge, { top: 3, left: 3, right: -3, bottom: -3 }]} />
+          <View style={[styles.stackEdge, styles.stackEdgeFar]} />
+          <View style={[styles.stackEdge, styles.stackEdgeNear]} />
 
           {/* New / active page flat underneath */}
           <PageContent
@@ -502,8 +585,8 @@ export function PaperResultsSheet({
                 pointerEvents="none"
                 style={[
                   StyleSheet.absoluteFill,
+                  styles.underlayDim,
                   {
-                    backgroundColor: '#000',
                     opacity: turnAnim.interpolate({
                       inputRange: [0, 16, 60, 90],
                       outputRange: [0.14, 0.14, 0.04, 0],
@@ -515,12 +598,7 @@ export function PaperResultsSheet({
 
               <Shade
                 id="castFringe"
-                stops={[
-                  [0, '#000', 0],
-                  [0.82, '#000', 0.06],
-                  [0.96, '#000', 0.26],
-                  [1, '#000', 0],
-                ]}
+                stops={SHADE_STOPS.castFringe}
                 style={{
                   transformOrigin: 'top',
                   transform: [
@@ -569,11 +647,7 @@ export function PaperResultsSheet({
                 />
                 <Shade
                   id="turnSheen"
-                  stops={[
-                    [0, '#fff', 0.45],
-                    [0.35, '#fff', 0],
-                    [1, '#fff', 0],
-                  ]}
+                  stops={SHADE_STOPS.turnSheen}
                   style={{
                     opacity: turnAnim.interpolate({
                       inputRange: [0, 16, 45, 90],
@@ -584,10 +658,7 @@ export function PaperResultsSheet({
                 />
                 <Shade
                   id="turnTilt"
-                  stops={[
-                    [0, '#000', 0.1],
-                    [1, '#000', 0.45],
-                  ]}
+                  stops={SHADE_STOPS.turnTilt}
                   style={{
                     opacity: turnAnim.interpolate({
                       inputRange: [0, 16, 52, 90],
@@ -605,7 +676,7 @@ export function PaperResultsSheet({
       )}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   overlayWrap: {
@@ -617,11 +688,29 @@ const styles = StyleSheet.create({
     zIndex: 30,
     elevation: 16,
   },
+  topSpacer: {
+    height: TOP_H,
+  },
   stackEdge: {
     position: 'absolute',
     backgroundColor: '#ECE9E0',
     borderWidth: 1,
     borderColor: 'rgba(10, 10, 11, 0.22)',
+  },
+  stackEdgeFar: {
+    top: 6,
+    left: 6,
+    right: -6,
+    bottom: -6,
+  },
+  stackEdgeNear: {
+    top: 3,
+    left: 3,
+    right: -3,
+    bottom: -3,
+  },
+  underlayDim: {
+    backgroundColor: '#000',
   },
   pageSurface: {
     height: PAGE_H,

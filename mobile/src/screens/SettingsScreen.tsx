@@ -7,11 +7,12 @@ import {
   GhostMascot,
   RegistrationMark,
 } from '../components/AlbumPrimitives';
-import { useGhostMap } from '../context/GhostMapContext';
+import { useGhostMapActions, useGhostMapSettings } from '../context/GhostMapContext';
 import { COLORS, FONTS } from '../theme/tokens';
 
-export function SettingsScreen() {
-  const { settings, updateSettings } = useGhostMap();
+export const SettingsScreen = React.memo(function SettingsScreen() {
+  const settings = useGhostMapSettings();
+  const { updateSettings } = useGhostMapActions();
 
   return (
     <ScrollView
@@ -100,7 +101,7 @@ export function SettingsScreen() {
       </View>
     </ScrollView>
   );
-}
+});
 
 const styles = StyleSheet.create({
   screen: {

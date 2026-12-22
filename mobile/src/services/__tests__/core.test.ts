@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   GHOST_BLE,
   buildFrameStreamChunks,
+  computeFrameStreamStats,
   renderNavTo1BitFrame,
   rleDecode1Bit,
   rleEncode1Bit,
@@ -10,6 +11,7 @@ import {
 } from '../bleProtocol';
 import {
   bearingDeg,
+  decodePolyline as decodeRoutePolyline,
   generateGpxXml,
   haversineM,
   projectPolylineToScreen,
@@ -59,6 +61,7 @@ describe('Ghost Map BLE v1 Protocol', () => {
     }
     expect(stats.rawBytes).toBe(5000);
     expect(stats.rleBytes).toBeLessThan(200);
+    expect(computeFrameStreamStats(raw, 480)).toEqual(stats);
   });
 
   it('enforces <= 512 byte MTU when serializing large NavPackets', () => {
@@ -93,6 +96,15 @@ describe('Strava Polyline & Route Conversion', () => {
       expect(decoded[i].lat).toBeCloseTo(coords[i].lat, 4);
       expect(decoded[i].lng).toBeCloseTo(coords[i].lng, 4);
     }
+
+    // Verify precision-6 decoding used by OSRM geometries=polyline6
+    const p6Encoded = encodePolyline(coords.map((c) => ({ lat: c.lat * 10, lng: c.lng * 10 })));
+    const p6Decoded = decodeRoutePolyline(p6Encoded, 1e6);
+    expect(p6Decoded.length).toBe(coords.length);
+    for (let i = 0; i < coords.length; i++) {
+      expect(p6Decoded[i].lat).toBeCloseTo(coords[i].lat, 4);
+      expect(p6Decoded[i].lng).toBeCloseTo(coords[i].lng, 4);
+    }
   });
 
   it('converts a Strava route into a navigable CyclingRoute with steps', () => {
@@ -114,6 +126,9 @@ describe('Routing Math & GPX Export', () => {
     const projected = projectPolylineToScreen([a, b], a, 0);
     expect(projected[0]).toEqual([100, 145]);
     expect(projected[1][1]).toBeLessThan(145);
+
+    const projectedWithOffset = projectPolylineToScreen([b, a, b], a, 0, 2.4, 1);
+    expect(projectedWithOffset).toEqual(projected);
   });
 
   it('generates valid Strava GPX XML', () => {
