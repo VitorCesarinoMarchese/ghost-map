@@ -6,7 +6,12 @@ import {
   RegistrationMark,
 } from '../components/AlbumPrimitives';
 import { EInkPreview } from '../components/EInkPreview';
-import { useGhostMap } from '../context/GhostMapContext';
+import {
+  useFrameStreamStats,
+  useGhostMapActions,
+  useGhostMapBle,
+  useGhostMapNav,
+} from '../context/GhostMapContext';
 import type { GlyphMode } from '../services/bleProtocol';
 import { COLORS, FONTS } from '../theme/tokens';
 
@@ -18,21 +23,17 @@ const GLYPH_MODES: Array<{ label: string; value: GlyphMode | null }> = [
   { label: 'DONE', value: 3 },
 ];
 
-export function DeviceScreen() {
+export const DeviceScreen = React.memo(function DeviceScreen() {
+  const { bleState, invertDisplay, glyphOverride, bleLogs } = useGhostMapBle();
+  const { navPacket, headingDeg } = useGhostMapNav();
   const {
-    bleState,
-    invertDisplay,
-    glyphOverride,
-    lastFrameStats,
-    bleLogs,
-    navPacket,
-    headingDeg,
     connectBle,
     disconnectBle,
     toggleInvertDisplay,
     triggerGlyphTest,
     streamCurrentFrame,
-  } = useGhostMap();
+  } = useGhostMapActions();
+  const lastFrameStats = useFrameStreamStats();
 
   return (
     <ScrollView
@@ -150,7 +151,7 @@ export function DeviceScreen() {
       </ChamferCard>
     </ScrollView>
   );
-}
+});
 
 const styles = StyleSheet.create({
   screen: {

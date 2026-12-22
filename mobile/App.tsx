@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -22,12 +22,19 @@ const TABS: Array<{ key: TabKey; label: string; Icon: typeof Map }> = [
 function MainShell() {
   const [tab, setTab] = useState<TabKey>('map');
 
+  const navigateToMap = useCallback(() => {
+    setTab('map');
+  }, []);
+
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
       <StatusBar style="light" />
       <View style={styles.body}>
-        {tab === 'map' && <MapScreen />}
-        {tab === 'strava' && <StravaScreen onNavigateToMap={() => setTab('map')} />}
+        {/* Keep MapScreen mounted to preserve map tiles & search state; mount lighter tabs on demand */}
+        <View style={[styles.tabPane, tab !== 'map' && styles.tabPaneHidden]}>
+          <MapScreen isActive={tab === 'map'} />
+        </View>
+        {tab === 'strava' && <StravaScreen onNavigateToMap={navigateToMap} />}
         {tab === 'device' && <DeviceScreen />}
         {tab === 'settings' && <SettingsScreen />}
       </View>
@@ -69,6 +76,12 @@ const styles = StyleSheet.create({
   },
   body: {
     flex: 1,
+  },
+  tabPane: {
+    flex: 1,
+  },
+  tabPaneHidden: {
+    display: 'none',
   },
   tabBar: {
     flexDirection: 'row',

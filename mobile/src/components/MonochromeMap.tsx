@@ -1,17 +1,40 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Image, PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Animated, Image, PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Path, Polyline } from 'react-native-svg';
+import { useGhostMapNav } from '../context/GhostMapContext';
 import type { CyclingRoute } from '../services/routing';
 import { COLORS, FONTS } from '../theme/tokens';
 
 interface MonochromeMapProps {
   route: CyclingRoute;
-  riderIdx: number;
+  isActive?: boolean;
   height?: number;
   onPanActiveChange?: (active: boolean) => void;
 }
 
 const TILE_SIZE = 256;
+const SVG_PAD = 96;
+const DEFAULT_LAT = -23.5874;
+const DEFAULT_LNG = -46.6576;
+
+interface ScreenPoint {
+  x: number;
+  y: number;
+}
+
+interface TileItem {
+  key: string;
+  uri: string;
+  left: number;
+  top: number;
+}
+
+interface TileWindow {
+  minTileX: number;
+  maxTileX: number;
+  minTileY: number;
+  maxTileY: number;
+}
 
 function lngToNormX(lng: number): number {
   return (lng + 180) / 360;
@@ -23,54 +46,286 @@ function latToNormY(lat: number): number {
   return (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2;
 }
 
+function computeTileWindow(
+  baseOriginX: number,
+  baseOriginY: number,
+  panX: number,
+  panY: number,
+  width: number,
+  height: number,
+  numTiles: number
+): TileWindow {
+  const originX = baseOriginX + panX;
+  const originY = baseOriginY + panY;
+  return {
+    minTileX: Math.floor(originX / TILE_SIZE),
+    maxTileX: Math.floor((originX + width) / TILE_SIZE),
+    minTileY: Math.max(0, Math.floor(originY / TILE_SIZE)),
+    maxTileY: Math.min(numTiles - 1, Math.floor((originY + height) / TILE_SIZE)),
+  };
+}
+
 /**
- * High-contrast monochrome cycling map using CartoDB Dark Matter tiles
- * projected in Web Mercator so the route aligns with real streets.
+ * Decimate screen-space points closer than 1.5px so long routes emit minimal SVG vertices.
+ */
+function buildDecimatedPointsStr(
+  pts: ScreenPoint[],
+  offsetX: number,
+  offsetY: number,
+  endIdx: number
+): string {
+  if (endIdx < 0 || pts.length === 0) return '';
+  const last = Math.min(endIdx, pts.length - 1);
+  const out: string[] = [];
+  let prevX = -1e9;
+  let prevY = -1e9;
+
+  for (let i = 0; i <= last; i++) {
+    const x = pts[i].x - offsetX;
+    const y = pts[i].y - offsetY;
+    if (i === 0 || i === last) {
+      out.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+      prevX = x;
+      prevY = y;
+    } else {
+      const dx = x - prevX;
+      const dy = y - prevY;
+      if (dx * dx + dy * dy >= 2.25) {
+        out.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+        prevX = x;
+        prevY = y;
+      }
+    }
+  }
+  return out.join(' ');
+}
+
+const TileLayer = React.memo(function TileLayer({ tiles }: { tiles: TileItem[] }) {
+  return (
+    <View style={StyleSheet.absoluteFill} pointerEvents="none">
+      {tiles.map((t) => (
+        <Image
+          key={t.key}
+          source={{ uri: t.uri }}
+          fadeDuration={0}
+          style={{
+            position: 'absolute',
+            left: t.left,
+            top: t.top,
+            width: TILE_SIZE,
+            height: TILE_SIZE,
+          }}
+          resizeMode="cover"
+        />
+      ))}
+    </View>
+  );
+});
+
+const StaticRouteLayer = React.memo(function StaticRouteLayer({
+  svgLeft,
+  svgTop,
+  svgW,
+  svgH,
+  pointsStr,
+  startPt,
+  destPt,
+  hasRoute,
+}: {
+  svgLeft: number;
+  svgTop: number;
+  svgW: number;
+  svgH: number;
+  pointsStr: string;
+  startPt: ScreenPoint;
+  destPt: ScreenPoint;
+  hasRoute: boolean;
+}) {
+  if (!hasRoute || pointsStr.length === 0) return null;
+
+  return (
+    <Svg
+      width={svgW}
+      height={svgH}
+      viewBox={`0 0 ${svgW} ${svgH}`}
+      style={{ position: 'absolute', left: svgLeft, top: svgTop }}
+      pointerEvents="none"
+    >
+      {/* Dark halo for legibility over street labels */}
+      <Polyline
+        points={pointsStr}
+        fill="none"
+        stroke="rgba(10, 10, 11, 0.78)"
+        strokeWidth={5.5}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <Polyline
+        points={pointsStr}
+        fill="none"
+        stroke={COLORS.paper}
+        strokeWidth={2.8}
+        strokeDasharray="6 5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <Circle
+        cx={startPt.x - svgLeft}
+        cy={startPt.y - svgTop}
+        r={4.5}
+        fill={COLORS.ink}
+        stroke={COLORS.paper}
+        strokeWidth={2}
+      />
+      <Circle
+        cx={destPt.x - svgLeft}
+        cy={destPt.y - svgTop}
+        r={7}
+        fill="rgba(10, 10, 11, 0.7)"
+        stroke={COLORS.paper}
+        strokeWidth={2}
+      />
+      <Circle
+        cx={destPt.x - svgLeft}
+        cy={destPt.y - svgTop}
+        r={2.5}
+        fill={COLORS.nothingRed}
+      />
+    </Svg>
+  );
+});
+
+/**
+ * Isolated 1Hz rider progress overlay: only mounted while MapScreen is active so
+ * ride ticks never re-render MonochromeMap, tiles, or hidden tabs.
+ */
+const RiderProgressLayer = React.memo(function RiderProgressLayer({
+  hasRoute,
+  worldPts,
+  defaultPt,
+  svgLeft,
+  svgTop,
+  svgW,
+  svgH,
+}: {
+  hasRoute: boolean;
+  worldPts: ScreenPoint[];
+  defaultPt: ScreenPoint;
+  svgLeft: number;
+  svgTop: number;
+  svgW: number;
+  svgH: number;
+}) {
+  const { riderIdx } = useGhostMapNav();
+  const safeIdx = hasRoute ? Math.min(riderIdx, worldPts.length - 1) : 0;
+  const riderPt = hasRoute ? worldPts[safeIdx] : defaultPt;
+
+  const doneStr = useMemo(() => {
+    if (!hasRoute || safeIdx <= 0) return '';
+    return buildDecimatedPointsStr(worldPts, svgLeft, svgTop, safeIdx);
+  }, [hasRoute, worldPts, safeIdx, svgLeft, svgTop]);
+
+  return (
+    <>
+      {doneStr.length > 0 && (
+        <Svg
+          width={svgW}
+          height={svgH}
+          viewBox={`0 0 ${svgW} ${svgH}`}
+          style={{ position: 'absolute', left: svgLeft, top: svgTop }}
+          pointerEvents="none"
+        >
+          <Polyline
+            points={doneStr}
+            fill="none"
+            stroke={COLORS.nothingRed}
+            strokeWidth={3.5}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </Svg>
+      )}
+
+      <View
+        pointerEvents="none"
+        style={[
+          styles.riderMarkerWrap,
+          {
+            transform: [{ translateX: riderPt.x - 14 }, { translateY: riderPt.y - 14 }],
+          },
+        ]}
+      >
+        <Svg width={28} height={28} viewBox="0 0 28 28">
+          <Circle cx={14} cy={14} r={11} fill="rgba(215, 25, 33, 0.28)" />
+          <Path
+            d="M 14 7 L 8.5 20 L 14 17 L 19.5 20 Z"
+            fill={COLORS.paper}
+            stroke={COLORS.ink}
+            strokeWidth={1.2}
+          />
+        </Svg>
+      </View>
+    </>
+  );
+});
+
+const CoordPill = React.memo(function CoordPill({
+  totalWaypoints,
+  distanceM,
+}: {
+  totalWaypoints: number;
+  distanceM: number;
+}) {
+  const { riderIdx } = useGhostMapNav();
+  return (
+    <View style={styles.coordPill}>
+      <Text style={styles.coordText}>
+        {totalWaypoints > 0
+          ? `WP ${riderIdx + 1}/${totalWaypoints} // ${(distanceM / 1000).toFixed(1)} KM`
+          : 'NO ROUTE // FREE ROAM'}
+      </Text>
+    </View>
+  );
+});
+
+/**
+ * High-contrast monochrome cycling map using dark Web Mercator street tiles.
+ * Panning translates tiles + route via Animated.ValueXY (0 React renders within tile/SVG buffers),
+ * tile bounds derive synchronously from the active projection + pan anchor (no stale zoom frame),
+ * and 1Hz rider ticks update only RiderProgressLayer & CoordPill while the Map tab is active.
  */
 export const MonochromeMap = React.memo(function MonochromeMap({
   route,
-  riderIdx,
+  isActive = true,
   height = 260,
   onPanActiveChange,
 }: MonochromeMapProps) {
   const [width, setWidth] = useState(340);
   const [zoomOffset, setZoomOffset] = useState(0);
-  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
-  const panRef = useRef({ x: 0, y: 0 });
-  const panStartRef = useRef({ x: 0, y: 0 });
-  const rafRef = useRef<number | null>(null);
+  const [hasPanned, setHasPanned] = useState(false);
+  const [tileAnchorPan, setTileAnchorPan] = useState<ScreenPoint>({ x: 0, y: 0 });
+  const [svgAnchor, setSvgAnchor] = useState<ScreenPoint>({ x: 0, y: 0 });
+
+  const translateAnim = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const panRef = useRef<ScreenPoint>({ x: 0, y: 0 });
+  const panStartRef = useRef<ScreenPoint>({ x: 0, y: 0 });
+  const svgAnchorRef = useRef<ScreenPoint>({ x: 0, y: 0 });
+  const hasPannedRef = useRef(false);
+  const zoomOffsetRef = useRef(0);
   const onPanActiveRef = useRef(onPanActiveChange);
   onPanActiveRef.current = onPanActiveChange;
-
-  const updatePan = (next: { x: number; y: number }, immediate = false) => {
-    panRef.current = next;
-    if (immediate) {
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      setPanOffset(next);
-      return;
-    }
-    if (rafRef.current === null) {
-      rafRef.current = requestAnimationFrame(() => {
-        rafRef.current = null;
-        setPanOffset(panRef.current);
-      });
-    }
-  };
 
   // Precompute normalized Web Mercator coordinates and bounds once per route
   const routeGeo = useMemo(() => {
     const coords = route.coords;
     if (!coords.length) {
-      return { norm: [] as Array<{ x: number; y: number }>, minX: 0, maxX: 0, minY: 0, maxY: 0 };
+      return { norm: [] as ScreenPoint[], minX: 0, maxX: 0, minY: 0, maxY: 0 };
     }
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
-    const norm = new Array<{ x: number; y: number }>(coords.length);
+    const norm = new Array<ScreenPoint>(coords.length);
     for (let i = 0; i < coords.length; i++) {
       const nx = lngToNormX(coords[i].lng);
       const ny = latToNormY(coords[i].lat);
@@ -83,53 +338,14 @@ export const MonochromeMap = React.memo(function MonochromeMap({
     return { norm, minX, maxX, minY, maxY };
   }, [route.coords]);
 
-  // Reset pan & zoom when switching to a different route
-  useEffect(() => {
-    updatePan({ x: 0, y: 0 }, true);
-    setZoomOffset(0);
-    return () => {
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    };
-  }, [route.id]);
-
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: () => true,
-        onPanResponderTerminationRequest: () => false,
-        onShouldBlockNativeResponder: () => true,
-        onPanResponderGrant: () => {
-          panStartRef.current = { ...panRef.current };
-          onPanActiveRef.current?.(true);
-        },
-        onPanResponderMove: (_, g) => {
-          updatePan({
-            x: panStartRef.current.x - g.dx,
-            y: panStartRef.current.y - g.dy,
-          });
-        },
-        onPanResponderRelease: () => {
-          onPanActiveRef.current?.(false);
-        },
-        onPanResponderTerminate: () => {
-          onPanActiveRef.current?.(false);
-        },
-      }),
-    []
-  );
-
-  const isMoved = panOffset.x !== 0 || panOffset.y !== 0 || zoomOffset !== 0;
-
-  const { tiles, pointsStr, doneStr, riderPt, destPt, startPt, zoom } = useMemo(() => {
+  // Base projection depends ONLY on route, container size, and zoom — never on pan or riderIdx
+  const baseProj = useMemo(() => {
     const { norm, minX, maxX, minY, maxY } = routeGeo;
     const hasRoute = norm.length > 0;
-    const defaultLat = -23.5874;
-    const defaultLng = -46.6576;
-    const effectiveMinX = hasRoute ? minX : lngToNormX(defaultLng);
-    const effectiveMaxX = hasRoute ? maxX : lngToNormX(defaultLng);
-    const effectiveMinY = hasRoute ? minY : latToNormY(defaultLat);
-    const effectiveMaxY = hasRoute ? maxY : latToNormY(defaultLat);
+    const effectiveMinX = hasRoute ? minX : lngToNormX(DEFAULT_LNG);
+    const effectiveMaxX = hasRoute ? maxX : lngToNormX(DEFAULT_LNG);
+    const effectiveMinY = hasRoute ? minY : latToNormY(DEFAULT_LAT);
+    const effectiveMaxY = hasRoute ? maxY : latToNormY(DEFAULT_LAT);
 
     const pad = 34;
     const availW = Math.max(80, width - pad * 2);
@@ -153,153 +369,256 @@ export const MonochromeMap = React.memo(function MonochromeMap({
     const numTiles = 2 ** z;
     const worldSize = TILE_SIZE * numTiles;
 
-    const centerX = ((effectiveMinX + effectiveMaxX) / 2) * worldSize + panOffset.x;
-    const centerY = ((effectiveMinY + effectiveMaxY) / 2) * worldSize + panOffset.y;
-    const originX = centerX - width / 2;
-    const originY = centerY - height / 2;
+    const baseCenterX = ((effectiveMinX + effectiveMaxX) / 2) * worldSize;
+    const baseCenterY = ((effectiveMinY + effectiveMaxY) / 2) * worldSize;
+    const baseOriginX = baseCenterX - width / 2;
+    const baseOriginY = baseCenterY - height / 2;
 
-    const minTileX = Math.floor(originX / TILE_SIZE);
-    const maxTileX = Math.floor((originX + width) / TILE_SIZE);
-    const minTileY = Math.max(0, Math.floor(originY / TILE_SIZE));
-    const maxTileY = Math.min(numTiles - 1, Math.floor((originY + height) / TILE_SIZE));
+    const worldPts: ScreenPoint[] = hasRoute
+      ? norm.map((n) => ({
+          x: n.x * worldSize - baseOriginX,
+          y: n.y * worldSize - baseOriginY,
+        }))
+      : [];
 
-    const tileList: Array<{ key: string; uri: string; left: number; top: number }> = [];
+    const defaultPt: ScreenPoint = {
+      x: lngToNormX(DEFAULT_LNG) * worldSize - baseOriginX,
+      y: latToNormY(DEFAULT_LAT) * worldSize - baseOriginY,
+    };
+
+    return {
+      hasRoute,
+      zoom: z,
+      numTiles,
+      baseOriginX,
+      baseOriginY,
+      worldPts,
+      defaultPt,
+    };
+  }, [height, routeGeo, width, zoomOffset]);
+
+  // Derive tile window synchronously from active projection + tileAnchorPan (never stale on zoom/route switch)
+  const tileWindow = useMemo(
+    () =>
+      computeTileWindow(
+        baseProj.baseOriginX,
+        baseProj.baseOriginY,
+        tileAnchorPan.x,
+        tileAnchorPan.y,
+        width,
+        height,
+        baseProj.numTiles
+      ),
+    [baseProj.baseOriginX, baseProj.baseOriginY, baseProj.numTiles, tileAnchorPan.x, tileAnchorPan.y, width, height]
+  );
+
+  const baseProjRef = useRef(baseProj);
+  baseProjRef.current = baseProj;
+  const dimsRef = useRef({ width, height });
+  dimsRef.current = { width, height };
+  const tileWindowRef = useRef(tileWindow);
+  tileWindowRef.current = tileWindow;
+
+  const commitPan = useCallback(
+    (next: ScreenPoint, forceSync = false) => {
+      panRef.current = next;
+      translateAnim.setValue({ x: -next.x, y: -next.y });
+
+      const moved = next.x !== 0 || next.y !== 0;
+      if (moved !== hasPannedRef.current) {
+        hasPannedRef.current = moved;
+        setHasPanned(moved);
+      }
+
+      if (forceSync) {
+        setTileAnchorPan(next);
+        svgAnchorRef.current = next;
+        setSvgAnchor(next);
+        return;
+      }
+
+      const bp = baseProjRef.current;
+      const { width: w, height: h } = dimsRef.current;
+      const nextWin = computeTileWindow(bp.baseOriginX, bp.baseOriginY, next.x, next.y, w, h, bp.numTiles);
+      const prevWin = tileWindowRef.current;
+      if (
+        nextWin.minTileX !== prevWin.minTileX ||
+        nextWin.maxTileX !== prevWin.maxTileX ||
+        nextWin.minTileY !== prevWin.minTileY ||
+        nextWin.maxTileY !== prevWin.maxTileY
+      ) {
+        tileWindowRef.current = nextWin;
+        setTileAnchorPan(next);
+      }
+
+      const anchor = svgAnchorRef.current;
+      if (
+        Math.abs(next.x - anchor.x) > SVG_PAD * 0.85 ||
+        Math.abs(next.y - anchor.y) > SVG_PAD * 0.85
+      ) {
+        svgAnchorRef.current = next;
+        setSvgAnchor(next);
+      }
+    },
+    [translateAnim]
+  );
+
+  // Reset pan, zoom & tile anchor when switching to a different route
+  useEffect(() => {
+    const zero = { x: 0, y: 0 };
+    panRef.current = zero;
+    svgAnchorRef.current = zero;
+    hasPannedRef.current = false;
+    zoomOffsetRef.current = 0;
+    translateAnim.setValue(zero);
+    setZoomOffset(0);
+    setHasPanned(false);
+    setTileAnchorPan(zero);
+    setSvgAnchor(zero);
+  }, [route.id, translateAnim]);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: () => {
+          panStartRef.current = { ...panRef.current };
+          onPanActiveRef.current?.(true);
+        },
+        onPanResponderMove: (_, g) => {
+          commitPan(
+            {
+              x: panStartRef.current.x - g.dx,
+              y: panStartRef.current.y - g.dy,
+            },
+            false
+          );
+        },
+        onPanResponderRelease: () => {
+          commitPan(panRef.current, true);
+          onPanActiveRef.current?.(false);
+        },
+        onPanResponderTerminate: () => {
+          commitPan(panRef.current, true);
+          onPanActiveRef.current?.(false);
+        },
+      }),
+    [commitPan]
+  );
+
+  const tiles = useMemo<TileItem[]>(() => {
+    const { zoom, numTiles, baseOriginX, baseOriginY } = baseProj;
+    const { minTileX, maxTileX, minTileY, maxTileY } = tileWindow;
+    const tileList: TileItem[] = [];
     for (let ty = minTileY; ty <= maxTileY; ty++) {
       for (let tx = minTileX; tx <= maxTileX; tx++) {
         const wrappedX = ((tx % numTiles) + numTiles) % numTiles;
         tileList.push({
-          key: `${z}-${tx}-${ty}`,
-          uri: `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${z}/${ty}/${wrappedX}`,
-          left: tx * TILE_SIZE - originX,
-          top: ty * TILE_SIZE - originY,
+          key: `${zoom}-${tx}-${ty}`,
+          uri: `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${zoom}/${ty}/${wrappedX}`,
+          left: tx * TILE_SIZE - baseOriginX,
+          top: ty * TILE_SIZE - baseOriginY,
         });
       }
     }
+    return tileList;
+  }, [baseProj, tileWindow]);
 
-    if (!hasRoute) {
-      const centerPt = {
-        x: lngToNormX(defaultLng) * worldSize - originX,
-        y: latToNormY(defaultLat) * worldSize - originY,
-      };
-      return {
-        tiles: tileList,
-        pointsStr: '',
-        doneStr: '',
-        riderPt: centerPt,
-        destPt: centerPt,
-        startPt: centerPt,
-        zoom: z,
-      };
+  const svgLeft = svgAnchor.x - SVG_PAD;
+  const svgTop = svgAnchor.y - SVG_PAD;
+  const svgW = width + SVG_PAD * 2;
+  const svgH = height + SVG_PAD * 2;
+
+  const { pointsStr, startPt, destPt } = useMemo(() => {
+    if (!baseProj.hasRoute) {
+      return { pointsStr: '', startPt: baseProj.defaultPt, destPt: baseProj.defaultPt };
     }
-
-    const pts = norm.map((n) => ({
-      x: n.x * worldSize - originX,
-      y: n.y * worldSize - originY,
-    }));
-    const safeIdx = Math.min(riderIdx, pts.length - 1);
-
+    const pts = baseProj.worldPts;
     return {
-      tiles: tileList,
-      pointsStr: pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' '),
-      doneStr: pts
-        .slice(0, safeIdx + 1)
-        .map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-        .join(' '),
-      riderPt: pts[safeIdx],
-      destPt: pts[pts.length - 1],
+      pointsStr: buildDecimatedPointsStr(pts, svgLeft, svgTop, pts.length - 1),
       startPt: pts[0],
-      zoom: z,
+      destPt: pts[pts.length - 1],
     };
-  }, [height, panOffset.x, panOffset.y, riderIdx, routeGeo, width, zoomOffset]);
+  }, [baseProj, svgLeft, svgTop]);
+
+  const isMoved = hasPanned || zoomOffset !== 0;
+
+  const handleZoomIn = useCallback(() => {
+    if (zoomOffsetRef.current >= 3) return;
+    const nextZ = zoomOffsetRef.current + 1;
+    zoomOffsetRef.current = nextZ;
+    setZoomOffset(nextZ);
+    commitPan({ x: panRef.current.x * 2, y: panRef.current.y * 2 }, true);
+  }, [commitPan]);
+
+  const handleZoomOut = useCallback(() => {
+    if (zoomOffsetRef.current <= -3) return;
+    const nextZ = zoomOffsetRef.current - 1;
+    zoomOffsetRef.current = nextZ;
+    setZoomOffset(nextZ);
+    commitPan({ x: panRef.current.x / 2, y: panRef.current.y / 2 }, true);
+  }, [commitPan]);
+
+  const handleRecenter = useCallback(() => {
+    zoomOffsetRef.current = 0;
+    setZoomOffset(0);
+    commitPan({ x: 0, y: 0 }, true);
+  }, [commitPan]);
+
+  const handleLayout = useCallback((e: { nativeEvent: { layout: { width: number } } }) => {
+    const nextW = Math.round(e.nativeEvent.layout.width);
+    if (nextW > 0) {
+      setWidth((prev) => (prev === nextW ? prev : nextW));
+    }
+  }, []);
 
   return (
     <View
       style={[styles.container, { height }]}
       {...panResponder.panHandlers}
-      onLayout={(e) => {
-        const nextW = Math.round(e.nativeEvent.layout.width);
-        if (nextW > 0 && nextW !== width) setWidth(nextW);
-      }}
+      onLayout={handleLayout}
     >
-      {/* Esri Dark Gray Canvas street tiles (keyless, dark monochrome) */}
-      <View style={StyleSheet.absoluteFill} pointerEvents="none">
-        {tiles.map((t) => (
-          <Image
-            key={t.key}
-            source={{ uri: t.uri }}
-            style={{
-              position: 'absolute',
-              left: t.left,
-              top: t.top,
-              width: TILE_SIZE,
-              height: TILE_SIZE,
-            }}
-            resizeMode="cover"
-          />
-        ))}
-      </View>
-
-      {/* Route overlay in exact Web Mercator coordinates */}
-      <Svg
-        width={width}
-        height={height}
-        viewBox={`0 0 ${width} ${height}`}
-        style={StyleSheet.absoluteFill}
+      {/* Translated map world: tiles + route + rider move together without React relayout */}
+      <Animated.View
         pointerEvents="none"
+        style={[
+          StyleSheet.absoluteFill,
+          {
+            transform: [
+              { translateX: translateAnim.x },
+              { translateY: translateAnim.y },
+            ],
+          },
+        ]}
       >
-        {/* Remaining route with dark halo for legibility over street labels */}
-        {pointsStr.length > 0 && (
-          <>
-            <Polyline
-              points={pointsStr}
-              fill="none"
-              stroke="rgba(10, 10, 11, 0.78)"
-              strokeWidth={5.5}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <Polyline
-              points={pointsStr}
-              fill="none"
-              stroke={COLORS.paper}
-              strokeWidth={2.8}
-              strokeDasharray="6 5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </>
-        )}
+        <TileLayer tiles={tiles} />
 
-        {/* Completed solid trail */}
-        {doneStr.length > 0 && (
-          <Polyline
-            points={doneStr}
-            fill="none"
-            stroke={COLORS.nothingRed}
-            strokeWidth={3.5}
-            strokeLinecap="round"
-            strokeLinejoin="round"
+        <StaticRouteLayer
+          svgLeft={svgLeft}
+          svgTop={svgTop}
+          svgW={svgW}
+          svgH={svgH}
+          pointsStr={pointsStr}
+          startPt={startPt}
+          destPt={destPt}
+          hasRoute={baseProj.hasRoute}
+        />
+
+        {isActive && (
+          <RiderProgressLayer
+            hasRoute={baseProj.hasRoute}
+            worldPts={baseProj.worldPts}
+            defaultPt={baseProj.defaultPt}
+            svgLeft={svgLeft}
+            svgTop={svgTop}
+            svgW={svgW}
+            svgH={svgH}
           />
         )}
-
-        {/* Origin & destination markers (only when a route is active) */}
-        {route.coords.length > 0 && (
-          <>
-            <Circle cx={startPt.x} cy={startPt.y} r={4.5} fill={COLORS.ink} stroke={COLORS.paper} strokeWidth={2} />
-            <Circle cx={destPt.x} cy={destPt.y} r={7} fill="rgba(10, 10, 11, 0.7)" stroke={COLORS.paper} strokeWidth={2} />
-            <Circle cx={destPt.x} cy={destPt.y} r={2.5} fill={COLORS.nothingRed} />
-          </>
-        )}
-
-        {/* Rider pulse & chevron */}
-        <Circle cx={riderPt.x} cy={riderPt.y} r={11} fill="rgba(215, 25, 33, 0.28)" />
-        <Path
-          d={`M ${riderPt.x} ${riderPt.y - 7} L ${riderPt.x - 5.5} ${riderPt.y + 6} L ${riderPt.x} ${riderPt.y + 3} L ${riderPt.x + 5.5} ${riderPt.y + 6} Z`}
-          fill={COLORS.paper}
-          stroke={COLORS.ink}
-          strokeWidth={1.2}
-        />
-      </Svg>
+      </Animated.View>
 
       {/* Top-left route source stamp */}
       <View style={styles.badge}>
@@ -310,60 +629,29 @@ export const MonochromeMap = React.memo(function MonochromeMap({
           ]}
         />
         <Text style={styles.badgeText}>
-          {route.source === 'strava' ? 'STRAVA ROUTE' : 'OSRM CYCLING'} · Z{zoom}
+          {route.source === 'strava' ? 'STRAVA ROUTE' : 'OSRM CYCLING'} · Z{baseProj.zoom}
         </Text>
       </View>
 
       {/* Top-right zoom & recenter controls */}
       <View style={styles.zoomControls}>
-        <Pressable
-          style={styles.zoomBtn}
-          onPress={() => {
-            setZoomOffset((z) => {
-              if (z >= 3) return z;
-              updatePan({ x: panRef.current.x * 2, y: panRef.current.y * 2 });
-              return z + 1;
-            });
-          }}
-          accessibilityLabel="Zoom in"
-        >
+        <Pressable style={styles.zoomBtn} onPress={handleZoomIn} accessibilityLabel="Zoom in">
           <Text style={styles.zoomBtnText}>+</Text>
         </Pressable>
-        <Pressable
-          style={styles.zoomBtn}
-          onPress={() => {
-            setZoomOffset((z) => {
-              if (z <= -3) return z;
-              updatePan({ x: panRef.current.x / 2, y: panRef.current.y / 2 });
-              return z - 1;
-            });
-          }}
-          accessibilityLabel="Zoom out"
-        >
+        <Pressable style={styles.zoomBtn} onPress={handleZoomOut} accessibilityLabel="Zoom out">
           <Text style={styles.zoomBtnText}>−</Text>
         </Pressable>
         {isMoved && (
-          <Pressable
-            style={styles.zoomBtn}
-            onPress={() => {
-              updatePan({ x: 0, y: 0 });
-              setZoomOffset(0);
-            }}
-            accessibilityLabel="Recenter map"
-          >
+          <Pressable style={styles.zoomBtn} onPress={handleRecenter} accessibilityLabel="Recenter map">
             <Text style={styles.recenterText}>◎</Text>
           </Pressable>
         )}
       </View>
 
       {/* Bottom-left coordinate telemetry */}
-      <View style={styles.coordPill}>
-        <Text style={styles.coordText}>
-          {route.coords.length > 0
-            ? `WP ${riderIdx + 1}/${route.coords.length} // ${(route.distanceM / 1000).toFixed(1)} KM`
-            : 'NO ROUTE // FREE ROAM'}
-        </Text>
-      </View>
+      {isActive && (
+        <CoordPill totalWaypoints={route.coords.length} distanceM={route.distanceM} />
+      )}
     </View>
   );
 });
@@ -376,6 +664,13 @@ const styles = StyleSheet.create({
     borderRadius: 2,
     overflow: 'hidden',
     position: 'relative',
+  },
+  riderMarkerWrap: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    width: 28,
+    height: 28,
   },
   badge: {
     position: 'absolute',

@@ -4,6 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   GHOST_BLE,
   buildFrameStreamChunks,
+  computeFrameStreamStats,
   renderNavTo1BitFrame,
   serializeNavPacket,
   type FrameStreamStats,
@@ -39,7 +40,7 @@ const STORAGE_KEY = 'ghostmap:settings:v1';
 
 export type BleConnectionState = 'disconnected' | 'scanning' | 'connected' | 'simulated';
 
-interface PersistedSettings {
+export interface PersistedSettings {
   clientId: string;
   clientSecret: string;
   units: 'km' | 'mi';
@@ -48,16 +49,36 @@ interface PersistedSettings {
   autoSleepMin: number;
 }
 
-interface GhostMapContextValue {
-  // Route & Navigation
+export interface GhostMapRouteState {
   activeRoute: CyclingRoute;
   routeAlternatives: CyclingRoute[];
+}
+
+export interface GhostMapNavState {
   riderIdx: number;
   isRiding: boolean;
   headingDeg: number;
   navPacket: NavPacket;
   streetName: string;
   recordedPoints: RecordedTrackPoint[];
+}
+
+export interface GhostMapBleState {
+  bleState: BleConnectionState;
+  invertDisplay: boolean;
+  glyphOverride: GlyphMode | null;
+  bleLogs: string[];
+}
+
+export interface GhostMapStravaState {
+  stravaConnected: boolean;
+  stravaDemoMode: boolean;
+  athlete: StravaAthlete | null;
+  stravaRoutes: StravaRouteItem[];
+  stravaActivities: StravaActivityItem[];
+}
+
+export interface GhostMapActions {
   searchPlaces: (query: string, signal?: AbortSignal) => Promise<GeocodedPlace[]>;
   routeToPlace: (place: GeocodedPlace) => Promise<string>;
   searchAndRoute: (query: string) => Promise<string>;
@@ -65,33 +86,16 @@ interface GhostMapContextValue {
   resetRide: () => void;
   cancelRoute: () => void;
   selectRoute: (route: CyclingRoute, alternatives?: CyclingRoute[]) => void;
-
-  // BLE & Hardware
-  bleState: BleConnectionState;
-  invertDisplay: boolean;
-  glyphOverride: GlyphMode | null;
-  lastFrameStats: FrameStreamStats;
-  bleLogs: string[];
   connectBle: (simulate?: boolean) => Promise<void>;
   disconnectBle: () => void;
   toggleInvertDisplay: () => void;
   triggerGlyphTest: (mode: GlyphMode | null) => void;
   streamCurrentFrame: () => Promise<void>;
-
-  // Strava
-  stravaConnected: boolean;
-  stravaDemoMode: boolean;
-  athlete: StravaAthlete | null;
-  stravaRoutes: StravaRouteItem[];
-  stravaActivities: StravaActivityItem[];
   connectStravaDemo: () => void;
   disconnectStrava: () => void;
   loadStravaRoute: (item: StravaRouteItem) => void;
   syncRideToStrava: () => Promise<string>;
   refreshStravaData: () => Promise<void>;
-
-  // Settings
-  settings: PersistedSettings;
   updateSettings: (patch: Partial<PersistedSettings>) => void;
 }
 
@@ -104,7 +108,15 @@ const DEFAULT_SETTINGS: PersistedSettings = {
   autoSleepMin: 5,
 };
 
-const GhostMapContext = createContext<GhostMapContextValue | null>(null);
+const DEFAULT_POS: LatLng = { lat: -23.5874, lng: -46.6576 };
+
+const RouteContext = createContext<GhostMapRouteState | null>(null);
+const NavContext = createContext<GhostMapNavState | null>(null);
+const BleContext = createContext<GhostMapBleState | null>(null);
+const BleStatusContext = createContext<BleConnectionState | null>(null);
+const StravaContext = createContext<GhostMapStravaState | null>(null);
+const SettingsContext = createContext<PersistedSettings | null>(null);
+const ActionsContext = createContext<GhostMapActions | null>(null);
 
 export function GhostMapProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<PersistedSettings>(DEFAULT_SETTINGS);
@@ -166,10 +178,8 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const currentPos: LatLng = activeRoute.coords[Math.min(riderIdx, activeRoute.coords.length - 1)] ?? {
-    lat: -23.5874,
-    lng: -46.6576,
-  };
+  const currentPos: LatLng =
+    activeRoute.coords[Math.min(riderIdx, activeRoute.coords.length - 1)] ?? DEFAULT_POS;
   const nextPos: LatLng =
     activeRoute.coords[Math.min(riderIdx + 1, activeRoute.coords.length - 1)] ?? currentPos;
 
@@ -195,13 +205,14 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     const autoGlyph: GlyphMode =
       maneuver === 'F' ? 3 : distToTurn <= 35 ? 2 : distToTurn <= 90 ? 1 : 0;
 
+    const startIndex = riderIdx > 0 ? riderIdx - 1 : 0;
     const pkt: NavPacket = {
       t: maneuver,
       d: distToTurn,
       s: isRiding ? 23 : 0,
       b: 88,
       g: glyphOverride ?? autoGlyph,
-      p: projectPolylineToScreen(activeRoute.coords.slice(Math.max(0, riderIdx - 1)), currentPos, headingDeg),
+      p: projectPolylineToScreen(activeRoute.coords, currentPos, headingDeg, 2.4, startIndex),
     };
 
     return {
@@ -210,22 +221,44 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     };
   }, [activeRoute, currentPos, glyphOverride, headingDeg, isRiding, riderIdx]);
 
-  const lastFrameStats = useMemo<FrameStreamStats>(() => {
-    const frame = renderNavTo1BitFrame(navPacket, headingDeg);
-    return buildFrameStreamChunks(frame, GHOST_BLE.FRAME_WIDTH, GHOST_BLE.FRAME_HEIGHT, settings.invertDisplay).stats;
-  }, [navPacket, headingDeg, settings.invertDisplay]);
+  // Refs for volatile state so action callbacks keep stable identity across ticks
+  const stateRef = useRef({
+    currentPos,
+    activeRoute,
+    riderIdx,
+    headingDeg,
+    navPacket,
+    invertDisplay: settings.invertDisplay,
+    stravaConnected,
+    stravaDemoMode,
+    tokens,
+    athlete,
+  });
+  stateRef.current = {
+    currentPos,
+    activeRoute,
+    riderIdx,
+    headingDeg,
+    navPacket,
+    invertDisplay: settings.invertDisplay,
+    stravaConnected,
+    stravaDemoMode,
+    tokens,
+    athlete,
+  };
 
   const streamCurrentFrame = useCallback(async () => {
-    const json = serializeNavPacket(navPacket);
-    const frame = renderNavTo1BitFrame(navPacket, headingDeg);
+    const { navPacket: pkt, headingDeg: hdg, invertDisplay } = stateRef.current;
+    const json = serializeNavPacket(pkt);
+    const frame = renderNavTo1BitFrame(pkt, hdg);
     const { stats } = buildFrameStreamChunks(
       frame,
       GHOST_BLE.FRAME_WIDTH,
       GHOST_BLE.FRAME_HEIGHT,
-      settings.invertDisplay
+      invertDisplay
     );
     pushLog(`TX JSON ${json.length}B + RLE ${stats.rleBytes}B (${stats.chunkCount} chunks)`);
-  }, [headingDeg, navPacket, pushLog, settings.invertDisplay]);
+  }, [pushLog]);
 
   // Ride simulation loop (automatically paused in background to save battery)
   useEffect(() => {
@@ -312,20 +345,24 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     async (query: string, signal?: AbortSignal): Promise<GeocodedPlace[]> => {
       const trimmed = query.trim();
       if (!trimmed) return [];
-      return searchDestinations(trimmed, currentPos, 6, signal);
+      return searchDestinations(trimmed, stateRef.current.currentPos, 6, signal);
     },
-    [currentPos]
+    []
   );
 
   const routeToPlace = useCallback(
     async (place: GeocodedPlace): Promise<string> => {
-      const routes = await fetchCyclingRoutes(currentPos, place.location, place.name.toUpperCase());
+      const routes = await fetchCyclingRoutes(
+        stateRef.current.currentPos,
+        place.location,
+        place.name.toUpperCase()
+      );
       if (!routes.length) return 'No cycling route available.';
       selectRoute(routes[0], routes);
       const altText = routes.length > 1 ? ` (${routes.length} options)` : '';
       return `Route ready: ${(routes[0].distanceM / 1000).toFixed(1)} km${altText}`;
     },
-    [currentPos, selectRoute]
+    [selectRoute]
   );
 
   const searchAndRoute = useCallback(
@@ -360,7 +397,6 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
           setBleState('connected');
           pushLog(`CONNECTED: ${device.name ?? 'GhostMap'}`);
         } else {
-          // On native Expo Go without custom BLE dev client, fall back cleanly to hardware simulator
           setBleState('simulated');
           pushLog('BLE SIMULATOR ACTIVE (BUILD DEV CLIENT FOR NATIVE BLE)');
         }
@@ -378,9 +414,10 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
   }, [pushLog]);
 
   const toggleInvertDisplay = useCallback(() => {
-    updateSettings({ invertDisplay: !settings.invertDisplay });
-    pushLog(`DISPLAY: ${!settings.invertDisplay ? 'DARK IPS' : 'LIGHT E-INK'}`);
-  }, [pushLog, settings.invertDisplay, updateSettings]);
+    const nextInvert = !stateRef.current.invertDisplay;
+    updateSettings({ invertDisplay: nextInvert });
+    pushLog(`DISPLAY: ${nextInvert ? 'DARK IPS' : 'LIGHT E-INK'}`);
+  }, [pushLog, updateSettings]);
 
   const triggerGlyphTest = useCallback(
     (mode: GlyphMode | null) => {
@@ -415,41 +452,49 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshStravaData = useCallback(async () => {
-    if (!stravaConnected) return;
-    if (stravaDemoMode || !tokens || !athlete) {
+    const { stravaConnected: connected, stravaDemoMode: demo, tokens: t, athlete: a } = stateRef.current;
+    if (!connected) return;
+    if (demo || !t || !a) {
       setStravaRoutes(DEMO_STRAVA_ROUTES);
       setStravaActivities(DEMO_STRAVA_ACTIVITIES);
       return;
     }
     const [routes, acts] = await Promise.all([
-      fetchStravaRoutes(tokens.accessToken, athlete.id),
-      fetchStravaActivities(tokens.accessToken),
+      fetchStravaRoutes(t.accessToken, a.id),
+      fetchStravaActivities(t.accessToken),
     ]);
     setStravaRoutes(routes);
     setStravaActivities(acts);
-  }, [athlete, stravaConnected, stravaDemoMode, tokens]);
+  }, []);
 
   const syncRideToStrava = useCallback(async (): Promise<string> => {
-    if (!stravaConnected) return 'Connect Strava first.';
+    const {
+      stravaConnected: connected,
+      stravaDemoMode: demo,
+      tokens: t,
+      activeRoute: route,
+      riderIdx: idx,
+    } = stateRef.current;
+    if (!connected) return 'Connect Strava first.';
     const recorded = recordedPointsRef.current;
     const pts: RecordedTrackPoint[] =
       recorded.length >= 2
         ? recorded
-        : activeRoute.coords.slice(0, Math.max(2, riderIdx + 1)).map((c, idx) => ({
+        : route.coords.slice(0, Math.max(2, idx + 1)).map((c, i) => ({
             lat: c.lat,
             lng: c.lng,
             ele: 760,
-            time: new Date(Date.now() - (10 - idx) * 15000).toISOString(),
+            time: new Date(Date.now() - (10 - i) * 15000).toISOString(),
           }));
 
-    if (stravaDemoMode || !tokens) {
+    if (demo || !t) {
       const newActivity: StravaActivityItem = {
         id: `act-${Date.now()}`,
-        name: `GHOST MAP // ${activeRoute.name}`,
+        name: `GHOST MAP // ${route.name}`,
         sportType: 'Ride',
-        distanceM: activeRoute.distanceM,
-        movingTimeS: Math.max(300, activeRoute.durationS),
-        elevationGainM: activeRoute.elevationGainM ?? 85,
+        distanceM: route.distanceM,
+        movingTimeS: Math.max(300, route.durationS),
+        elevationGainM: route.elevationGainM ?? 85,
         averageSpeedMs: 6.1,
         startDate: new Date().toISOString(),
         summaryPolyline: DEMO_STRAVA_ROUTES[0].summaryPolyline,
@@ -460,25 +505,55 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     }
 
     const res = await uploadRideToStrava({
-      accessToken: tokens.accessToken,
-      name: `Ghost Map — ${activeRoute.name}`,
+      accessToken: t.accessToken,
+      name: `Ghost Map — ${route.name}`,
       description: 'Navigated & recorded with Ghost Map ESP32 + Companion App',
       points: pts,
     });
     pushLog(`STRAVA UPLOAD #${res.uploadId}`);
     return `Uploaded to Strava (#${res.uploadId})`;
-  }, [activeRoute, pushLog, riderIdx, stravaConnected, stravaDemoMode, tokens]);
+  }, [pushLog]);
 
-  const value = useMemo<GhostMapContextValue>(
+  const routeValue = useMemo<GhostMapRouteState>(
+    () => ({ activeRoute, routeAlternatives }),
+    [activeRoute, routeAlternatives]
+  );
+
+  const navValue = useMemo<GhostMapNavState>(
     () => ({
-      activeRoute,
-      routeAlternatives,
       riderIdx,
       isRiding,
       headingDeg,
       navPacket,
       streetName,
       recordedPoints: recordedPointsRef.current,
+    }),
+    [riderIdx, isRiding, headingDeg, navPacket, streetName]
+  );
+
+  const bleValue = useMemo<GhostMapBleState>(
+    () => ({
+      bleState,
+      invertDisplay: settings.invertDisplay,
+      glyphOverride,
+      bleLogs,
+    }),
+    [bleState, settings.invertDisplay, glyphOverride, bleLogs]
+  );
+
+  const stravaValue = useMemo<GhostMapStravaState>(
+    () => ({
+      stravaConnected,
+      stravaDemoMode,
+      athlete,
+      stravaRoutes,
+      stravaActivities,
+    }),
+    [stravaConnected, stravaDemoMode, athlete, stravaRoutes, stravaActivities]
+  );
+
+  const actionsValue = useMemo<GhostMapActions>(
+    () => ({
       searchPlaces,
       routeToPlace,
       searchAndRoute,
@@ -486,37 +561,19 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
       resetRide,
       cancelRoute,
       selectRoute,
-      bleState,
-      invertDisplay: settings.invertDisplay,
-      glyphOverride,
-      lastFrameStats,
-      bleLogs,
       connectBle,
       disconnectBle,
       toggleInvertDisplay,
       triggerGlyphTest,
       streamCurrentFrame,
-      stravaConnected,
-      stravaDemoMode,
-      athlete,
-      stravaRoutes,
-      stravaActivities,
       connectStravaDemo,
       disconnectStrava,
       loadStravaRoute,
       syncRideToStrava,
       refreshStravaData,
-      settings,
       updateSettings,
     }),
     [
-      activeRoute,
-      routeAlternatives,
-      riderIdx,
-      isRiding,
-      headingDeg,
-      navPacket,
-      streetName,
       searchPlaces,
       routeToPlace,
       searchAndRoute,
@@ -524,21 +581,11 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
       resetRide,
       cancelRoute,
       selectRoute,
-      bleState,
-      settings,
-      glyphOverride,
-      lastFrameStats,
-      bleLogs,
       connectBle,
       disconnectBle,
       toggleInvertDisplay,
       triggerGlyphTest,
       streamCurrentFrame,
-      stravaConnected,
-      stravaDemoMode,
-      athlete,
-      stravaRoutes,
-      stravaActivities,
       connectStravaDemo,
       disconnectStrava,
       loadStravaRoute,
@@ -548,11 +595,72 @@ export function GhostMapProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
-  return <GhostMapContext.Provider value={value}>{children}</GhostMapContext.Provider>;
+  return (
+    <ActionsContext.Provider value={actionsValue}>
+      <SettingsContext.Provider value={settings}>
+        <BleStatusContext.Provider value={bleState}>
+          <BleContext.Provider value={bleValue}>
+            <StravaContext.Provider value={stravaValue}>
+              <RouteContext.Provider value={routeValue}>
+                <NavContext.Provider value={navValue}>{children}</NavContext.Provider>
+              </RouteContext.Provider>
+            </StravaContext.Provider>
+          </BleContext.Provider>
+        </BleStatusContext.Provider>
+      </SettingsContext.Provider>
+    </ActionsContext.Provider>
+  );
 }
 
-export function useGhostMap() {
-  const ctx = useContext(GhostMapContext);
-  if (!ctx) throw new Error('useGhostMap must be used within GhostMapProvider');
+export function useGhostMapRoute(): GhostMapRouteState {
+  const ctx = useContext(RouteContext);
+  if (!ctx) throw new Error('useGhostMapRoute must be used within GhostMapProvider');
   return ctx;
+}
+
+export function useGhostMapNav(): GhostMapNavState {
+  const ctx = useContext(NavContext);
+  if (!ctx) throw new Error('useGhostMapNav must be used within GhostMapProvider');
+  return ctx;
+}
+
+export function useGhostMapBle(): GhostMapBleState {
+  const ctx = useContext(BleContext);
+  if (!ctx) throw new Error('useGhostMapBle must be used within GhostMapProvider');
+  return ctx;
+}
+
+export function useGhostMapBleStatus(): BleConnectionState {
+  const ctx = useContext(BleStatusContext);
+  if (ctx === null) throw new Error('useGhostMapBleStatus must be used within GhostMapProvider');
+  return ctx;
+}
+
+export function useGhostMapStrava(): GhostMapStravaState {
+  const ctx = useContext(StravaContext);
+  if (!ctx) throw new Error('useGhostMapStrava must be used within GhostMapProvider');
+  return ctx;
+}
+
+export function useGhostMapSettings(): PersistedSettings {
+  const ctx = useContext(SettingsContext);
+  if (!ctx) throw new Error('useGhostMapSettings must be used within GhostMapProvider');
+  return ctx;
+}
+
+export function useGhostMapActions(): GhostMapActions {
+  const ctx = useContext(ActionsContext);
+  if (!ctx) throw new Error('useGhostMapActions must be used within GhostMapProvider');
+  return ctx;
+}
+
+/**
+ * Lazily computes 200x200 1-bit framebuffer RLE stats only for consumers that display them.
+ */
+export function useFrameStreamStats(): FrameStreamStats {
+  const { navPacket, headingDeg } = useGhostMapNav();
+  return useMemo(() => {
+    const frame = renderNavTo1BitFrame(navPacket, headingDeg);
+    return computeFrameStreamStats(frame);
+  }, [navPacket, headingDeg]);
 }

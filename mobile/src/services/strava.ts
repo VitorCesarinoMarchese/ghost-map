@@ -1,4 +1,5 @@
-import { buildStepsFromPolyline, generateGpxXml, type CyclingRoute, type LatLng, type RecordedTrackPoint } from './routing';
+import { buildStepsFromPolyline, decodePolyline, generateGpxXml, type CyclingRoute, type LatLng, type RecordedTrackPoint } from './routing';
+export { decodePolyline };
 
 export const STRAVA_CONFIG = {
   AUTH_ENDPOINT: 'https://www.strava.com/oauth/mobile/authorize',
@@ -43,43 +44,6 @@ export interface StravaActivityItem {
   averageSpeedMs: number;
   startDate: string;
   summaryPolyline: string;
-}
-
-/**
- * Decode Google/Strava Encoded Polyline Algorithm format into LatLng[].
- */
-export function decodePolyline(encoded: string): LatLng[] {
-  const coords: LatLng[] = [];
-  let index = 0;
-  let lat = 0;
-  let lng = 0;
-
-  while (index < encoded.length) {
-    let shift = 0;
-    let result = 0;
-    let byte: number;
-    do {
-      byte = encoded.charCodeAt(index++) - 63;
-      result |= (byte & 0x1f) << shift;
-      shift += 5;
-    } while (byte >= 0x20 && index < encoded.length);
-    const dlat = result & 1 ? ~(result >> 1) : result >> 1;
-    lat += dlat;
-
-    shift = 0;
-    result = 0;
-    do {
-      byte = encoded.charCodeAt(index++) - 63;
-      result |= (byte & 0x1f) << shift;
-      shift += 5;
-    } while (byte >= 0x20 && index < encoded.length);
-    const dlng = result & 1 ? ~(result >> 1) : result >> 1;
-    lng += dlng;
-
-    coords.push({ lat: lat / 1e5, lng: lng / 1e5 });
-  }
-
-  return coords;
 }
 
 /**

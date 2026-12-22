@@ -99,6 +99,36 @@ export function rleDecode1Bit(rle: Uint8Array, expectedSize: number = GHOST_BLE.
 }
 
 /**
+ * Compute RLE and BLE chunk stats in a single pass without allocating chunk buffers.
+ */
+export function computeFrameStreamStats(
+  frameBuf: Uint8Array,
+  maxChunkBytes: number = GHOST_BLE.MAX_CHUNK_BYTES
+): FrameStreamStats {
+  const len = frameBuf.length;
+  let rleBytes = 0;
+  let i = 0;
+  while (i < len) {
+    const val = frameBuf[i];
+    let count = 1;
+    const maxCount = len - i < 255 ? len - i : 255;
+    while (count < maxCount && frameBuf[i + count] === val) {
+      count++;
+    }
+    rleBytes += 2;
+    i += count;
+  }
+  const maxPayload = Math.max(2, (maxChunkBytes - 1) & ~1);
+  const dataChunks = rleBytes > 0 ? Math.ceil(rleBytes / maxPayload) : 0;
+  return {
+    rawBytes: len,
+    rleBytes,
+    compressionRatio: len > 0 ? Number((rleBytes / len).toFixed(2)) : 1,
+    chunkCount: 2 + dataChunks,
+  };
+}
+
+/**
  * Package a 1-bit framebuffer into BLE Write-Without-Response chunks:
  * - 0x01 START: [0x01, w_lo, w_hi, h_lo, h_hi, invert]
  * - 0x02 DATA:  [0x02, count0, val0, ...] (even payload length, <= maxChunkBytes)

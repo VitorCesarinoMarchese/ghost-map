@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Path, Polyline } from 'react-native-svg';
 import type { NavPacket } from '../services/bleProtocol';
@@ -10,6 +10,8 @@ interface EInkPreviewProps {
   invert?: boolean;
   size?: number;
 }
+
+const BATTERY_SLOTS = [0, 1, 2, 3] as const;
 
 /**
  * Live 200x200 1-Bit E-Ink / IPS Display Simulator mirroring the ESP32 screen.
@@ -29,7 +31,11 @@ export const EInkPreview = React.memo(function EInkPreview({
   const nx = 100 + Math.cos(northAngle) * 72;
   const ny = 112 + Math.sin(northAngle) * 72;
 
-  const polylinePoints = pkt.p.map(([x, y]) => `${x},${y}`).join(' ');
+  const polylinePoints = useMemo(() => {
+    if (pkt.p.length < 2) return '';
+    return pkt.p.map(([x, y]) => `${x},${y}`).join(' ');
+  }, [pkt.p]);
+
   const distText = pkt.d >= 1000 ? `${(pkt.d / 1000).toFixed(1)}KM` : `${pkt.d}M`;
   const bars = Math.max(0, Math.min(4, Math.floor(pkt.b / 25)));
 
@@ -68,7 +74,7 @@ export const EInkPreview = React.memo(function EInkPreview({
             />
 
             {/* Dotted route polyline */}
-            {pkt.p.length >= 2 && (
+            {polylinePoints.length > 0 && (
               <Polyline
                 points={polylinePoints}
                 fill="none"
@@ -94,7 +100,7 @@ export const EInkPreview = React.memo(function EInkPreview({
             {renderTurnArrow()}
 
             {/* Battery dots bottom right */}
-            {[0, 1, 2, 3].map((i) => (
+            {BATTERY_SLOTS.map((i) => (
               <Circle
                 key={i}
                 cx={162 + i * 9}

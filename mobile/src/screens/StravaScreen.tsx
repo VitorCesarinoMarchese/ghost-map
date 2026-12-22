@@ -6,26 +6,23 @@ import {
   DottedDivider,
   RegistrationMark,
 } from '../components/AlbumPrimitives';
-import { useGhostMap } from '../context/GhostMapContext';
+import {
+  useGhostMapActions,
+  useGhostMapRoute,
+  useGhostMapStrava,
+} from '../context/GhostMapContext';
 import { COLORS, FONTS } from '../theme/tokens';
 
 interface StravaScreenProps {
   onNavigateToMap: () => void;
 }
 
-export function StravaScreen({ onNavigateToMap }: StravaScreenProps) {
-  const {
-    stravaConnected,
-    stravaDemoMode,
-    athlete,
-    stravaRoutes,
-    stravaActivities,
-    activeRoute,
-    connectStravaDemo,
-    disconnectStrava,
-    loadStravaRoute,
-    syncRideToStrava,
-  } = useGhostMap();
+export const StravaScreen = React.memo(function StravaScreen({ onNavigateToMap }: StravaScreenProps) {
+  const { stravaConnected, stravaDemoMode, athlete, stravaRoutes, stravaActivities } =
+    useGhostMapStrava();
+  const { activeRoute } = useGhostMapRoute();
+  const { connectStravaDemo, disconnectStrava, loadStravaRoute, syncRideToStrava } =
+    useGhostMapActions();
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -146,7 +143,7 @@ export function StravaScreen({ onNavigateToMap }: StravaScreenProps) {
       ))}
     </ScrollView>
   );
-}
+});
 
 const styles = StyleSheet.create({
   screen: {

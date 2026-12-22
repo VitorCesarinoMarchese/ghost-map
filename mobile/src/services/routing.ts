@@ -65,33 +65,41 @@ export function projectPolylineToScreen(
   coords: LatLng[],
   riderPos: LatLng,
   headingDeg: number,
-  metersPerPixel = 2.4
+  metersPerPixel = 2.4,
+  startIndex = 0
 ): Array<[number, number]> {
   const rad = (-headingDeg * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
   const metersPerLat = 111320;
   const metersPerLng = 111320 * Math.cos((riderPos.lat * Math.PI) / 180);
+  const invScale = 1 / metersPerPixel;
 
   const projected: Array<[number, number]> = [];
-  for (const pt of coords) {
+  const start = startIndex > 0 ? startIndex : 0;
+  for (let i = start; i < coords.length; i++) {
+    const pt = coords[i];
     const dxM = (pt.lng - riderPos.lng) * metersPerLng;
     const dyM = (pt.lat - riderPos.lat) * metersPerLat;
     // Rotate so heading points up (-Y on screen)
     const rx = dxM * cos - dyM * sin;
     const ry = dxM * sin + dyM * cos;
 
-    const sx = Math.round(100 + rx / metersPerPixel);
-    const sy = Math.round(145 - ry / metersPerPixel);
+    const sx = Math.round(100 + rx * invScale);
+    const sy = Math.round(145 - ry * invScale);
 
     if (sx >= -20 && sx <= 220 && sy >= -20 && sy <= 220) {
-      const clamped: [number, number] = [
-        Math.max(0, Math.min(200, sx)),
-        Math.max(0, Math.min(200, sy)),
-      ];
+      const cx = sx < 0 ? 0 : sx > 200 ? 200 : sx;
+      const cy = sy < 0 ? 0 : sy > 200 ? 200 : sy;
       const prev = projected[projected.length - 1];
-      if (!prev || Math.hypot(clamped[0] - prev[0], clamped[1] - prev[1]) >= 6) {
-        projected.push(clamped);
+      if (!prev) {
+        projected.push([cx, cy]);
+      } else {
+        const pdx = cx - prev[0];
+        const pdy = cy - prev[1];
+        if (pdx * pdx + pdy * pdy >= 36) {
+          projected.push([cx, cy]);
+        }
       }
     }
     if (projected.length >= 24) break;
@@ -130,21 +138,6 @@ function cacheSet<T>(map: Map<string, T>, key: string, value: T) {
     if (oldest !== undefined) map.delete(oldest);
   }
   map.set(key, value);
-}
-
-interface PhotonFeature {
-  geometry?: { coordinates?: [number, number] };
-  properties?: {
-    osm_id?: number | string;
-    name?: string;
-    street?: string;
-    housenumber?: string;
-    district?: string;
-    city?: string;
-    state?: string;
-    osm_value?: string;
-    osm_key?: string;
-  };
 }
 
 // Maps common cycling/location keywords to Nominatim bracketed OSM category queries
@@ -192,7 +185,6 @@ export async function searchDestinations(
   const params = new URLSearchParams({
     format: 'json',
     limit: String(Math.max(limit * 2, 12)),
-    addressdetails: '1',
   });
 
   if (poi && near) {
@@ -267,6 +259,40 @@ export async function geocodeDestination(
   };
 }
 
+export function decodePolyline(encoded: string, precision = 1e5): LatLng[] {
+  const coords: LatLng[] = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+
+  while (index < encoded.length) {
+    let shift = 0;
+    let result = 0;
+    let byte: number;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20 && index < encoded.length);
+    const dlat = result & 1 ? ~(result >> 1) : result >> 1;
+    lat += dlat;
+
+    shift = 0;
+    result = 0;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20 && index < encoded.length);
+    const dlng = result & 1 ? ~(result >> 1) : result >> 1;
+    lng += dlng;
+
+    coords.push({ lat: lat / precision, lng: lng / precision });
+  }
+
+  return coords;
+}
+
 export async function fetchCyclingRoutes(
   origin: LatLng,
   destination: LatLng,
@@ -276,14 +302,14 @@ export async function fetchCyclingRoutes(
   const cached = ROUTE_CACHE.get(cacheKey);
   if (cached) return cached;
 
-  const url = `https://router.project-osrm.org/route/v1/cycling/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
+  const url = `https://router.project-osrm.org/route/v1/cycling/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=polyline6&steps=true&alternatives=true`;
   const res = await fetch(url);
   if (!res.ok) return [];
   const data = (await res.json()) as {
     routes?: Array<{
       distance: number;
       duration: number;
-      geometry: { coordinates: Array<[number, number]> };
+      geometry: string;
       legs: Array<{
         steps: Array<{
           name: string;
@@ -297,7 +323,7 @@ export async function fetchCyclingRoutes(
 
   const now = Date.now();
   const routes = data.routes.map((r, idx) => {
-    const coords: LatLng[] = r.geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
+    const coords = decodePolyline(r.geometry, 1e6);
     const steps: RouteStep[] = (r.legs[0]?.steps ?? []).map((s) => ({
       instruction:
         s.maneuver.type === 'arrive'
